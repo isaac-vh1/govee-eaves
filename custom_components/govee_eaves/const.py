@@ -1,0 +1,44 @@
+"""Constants for Govee Eave Lights."""
+
+from __future__ import annotations
+
+DOMAIN = "govee_eaves"
+MANUFACTURER = "Govee"
+
+CONF_MODEL = "model"
+CONF_SEGMENTS = "segments"
+CONF_LIGHTS = "lights"
+CONF_SEGMENT_ENTITIES = "segment_entities"
+CONF_REPEAT = "repeat"
+
+DEFAULT_REPEAT = 2  # Govee controllers drop UDP packets; each command goes out this many times
+SEND_GAP = 0.04  # seconds between repeats and between packets
+COALESCE_DELAY = 0.08  # seconds to gather segment changes (e.g. a light group) into one send
+STREAM_KEEPALIVE = 2.0  # seconds between resends of a held stream frame
+
+# Model -> suggested (segments, lights). The H705E (100 ft) is confirmed on a real set:
+# 72 bulbs in 18 segments of 4. The others assume the same 4 bulbs per segment.
+MODELS: dict[str, dict] = {
+    "H705D": {"label": "Permanent Outdoor Lights 2, 50 ft", "segments": 9, "lights": 36},
+    "H705E": {"label": "Permanent Outdoor Lights 2, 100 ft", "segments": 18, "lights": 72},
+    "H705F": {"label": "Permanent Outdoor Lights 2 / Elite, 150 ft", "segments": 27, "lights": 108},
+    "OTHER": {"label": "Other Govee model with LAN control", "segments": 15, "lights": 0},
+}
+DEFAULT_MODEL = "H705F"
+
+SERVICE_SET_SEGMENTS = "set_segments"
+SERVICE_SET_PATTERN = "set_pattern"
+SERVICE_IDENTIFY_SEGMENTS = "identify_segments"
+SERVICE_STREAM_LIGHTS = "stream_lights"
+SERVICE_STREAM_PATTERN = "stream_pattern"
+SERVICE_IDENTIFY_LIGHTS = "identify_lights"
+SERVICE_STREAM_STOP = "stream_stop"
+
+ATTR_DEVICE_ID = "device_id"
+ATTR_SEGMENTS = "segments"
+ATTR_RGB = "rgb_color"
+ATTR_COLORS = "colors"
+ATTR_BLOCK = "block"
+ATTR_BRIGHTNESS = "brightness"
+ATTR_HOLD = "hold"
+ATTR_TURN_ON = "turn_on"

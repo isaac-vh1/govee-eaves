@@ -1,0 +1,13 @@
+{
+  "domain": "govee_eaves",
+  "name": "Govee Eave Lights",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/OWNER/govee-eaves",
+  "integration_type": "device",
+  "iot_class": "assumed_state",
+  "issue_tracker": "https://github.com/OWNER/govee-eaves/issues",
+  "requirements": [],
+  "version": "0.2.0"
+}

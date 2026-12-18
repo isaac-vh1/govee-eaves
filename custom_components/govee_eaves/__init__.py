@@ -1,0 +1,322 @@
+"""Govee Eave Lights: per-segment and per-light control of Govee permanent lights over LAN."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import voluptuous as vol
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_HOST, Platform
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import color as color_util
+
+from . import protocol
+from .const import (
+    ATTR_BLOCK,
+    ATTR_BRIGHTNESS,
+    ATTR_COLORS,
+    ATTR_DEVICE_ID,
+    ATTR_HOLD,
+    ATTR_RGB,
+    ATTR_SEGMENTS,
+    ATTR_TURN_ON,
+    CONF_LIGHTS,
+    CONF_MODEL,
+    CONF_REPEAT,
+    CONF_SEGMENT_ENTITIES,
+    CONF_SEGMENTS,
+    DEFAULT_REPEAT,
+    DOMAIN,
+    MANUFACTURER,
+    MODELS,
+    SERVICE_IDENTIFY_LIGHTS,
+    SERVICE_IDENTIFY_SEGMENTS,
+    SERVICE_SET_PATTERN,
+    SERVICE_SET_SEGMENTS,
+    SERVICE_STREAM_LIGHTS,
+    SERVICE_STREAM_PATTERN,
+    SERVICE_STREAM_STOP,
+)
+from .device import GoveeEavesDevice
+
+PLATFORMS = [Platform.LIGHT]
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+type GoveeEavesConfigEntry = ConfigEntry[GoveeEavesDevice]
+
+
+# --- config entry -----------------------------------------------------------------------
+
+
+def entry_option(entry: ConfigEntry, key: str, default: Any = None) -> Any:
+    """Options override what was entered at setup."""
+    return entry.options.get(key, entry.data.get(key, default))
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -> bool:
+    device = GoveeEavesDevice(
+        hass,
+        host=entry.data[CONF_HOST],
+        segments=int(entry_option(entry, CONF_SEGMENTS)),
+        lights=int(entry_option(entry, CONF_LIGHTS, 0)),
+        repeat=int(entry_option(entry, CONF_REPEAT, DEFAULT_REPEAT)),
+    )
+    await device.async_start()
+    entry.runtime_data = device
+    # The device exists even without segment entities, so services can target it.
+    model = entry_option(entry, CONF_MODEL, "")
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, entry.entry_id)},
+        manufacturer=MANUFACTURER,
+        model=MODELS.get(model, {}).get("label", model),
+        model_id=model if model in MODELS and model != "OTHER" else None,
+        name=entry.title,
+    )
+    _remove_stale_segments(hass, entry, device.segment_count)
+    entry.async_on_unload(entry.add_update_listener(_async_reload))
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+def _remove_stale_segments(hass: HomeAssistant, entry: ConfigEntry, count: int) -> None:
+    """Drop segment entities past the segment count, or all of them when switched off."""
+    keep = count if entry_option(entry, CONF_SEGMENT_ENTITIES, True) else 0
+    registry = er.async_get(hass)
+    prefix = f"{entry.entry_id}_segment_"
+    for ent in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if ent.unique_id.startswith(prefix):
+            try:
+                seg = int(ent.unique_id[len(prefix):])
+            except ValueError:
+                continue
+            if seg > keep:
+                registry.async_remove(ent.entity_id)
+
+
+async def _async_reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -> bool:
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        await entry.runtime_data.async_stop()
+    return unloaded
+
+
+# --- service field validators ---------------------------------------------------------------
+
+
+# Names that mean something brighter on lights than in web (CSS) colors: CSS "green" is
+# a dark (0, 128, 0). Everything else falls back to Home Assistant's CSS color names.
+LIGHT_COLORS: dict[str, protocol.RGB] = {
+    "green": (0, 255, 0),
+    "warmwhite": (255, 170, 80),
+    "coolwhite": (200, 220, 255),
+    "amber": (255, 140, 0),
+    "off": (0, 0, 0),
+}
+
+
+def color(value: Any) -> protocol.RGB:
+    """[255, 0, 0], "#ff0000" or a color name such as "red" or "warm white"."""
+    if isinstance(value, str):
+        text = value.strip()
+        if (named := LIGHT_COLORS.get(text.lower().replace(" ", ""))) is not None:
+            return named
+        if text.startswith("#") and len(text) == 7:
+            try:
+                return protocol.clamp_rgb(bytes.fromhex(text[1:]))
+            except ValueError as err:
+                raise vol.Invalid(f"{value!r} is not a hex color") from err
+        try:
+            return protocol.clamp_rgb(color_util.color_name_to_rgb(text.replace(" ", "")))
+        except ValueError as err:
+            raise vol.Invalid(f"{value!r} is not a color name, #rrggbb or [r, g, b]") from err
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        try:
+            return protocol.clamp_rgb([int(c) for c in value])
+        except (TypeError, ValueError) as err:
+            raise vol.Invalid(f"{value!r} is not an [r, g, b] color") from err
+    raise vol.Invalid(f"{value!r} is not a color name, #rrggbb or [r, g, b]")
+
+
+def segment_list(value: Any) -> list[int]:
+    """[1, 2, 3], 4, "1-5, 8" or "all"."""
+    items = value if isinstance(value, list) else [value]
+    result: set[int] = set()
+    for item in items:
+        if isinstance(item, int):
+            result.add(item)
+            continue
+        for part in str(item).replace(";", ",").split(","):
+            part = part.strip().lower()
+            if not part:
+                continue
+            if part == "all":
+                return []  # empty means every segment
+            try:
+                if "-" in part:
+                    start, end = (int(p) for p in part.split("-", 1))
+                    if end < start:
+                        start, end = end, start
+                    result.update(range(start, end + 1))
+                else:
+                    result.add(int(part))
+            except ValueError as err:
+                raise vol.Invalid(f"{part!r} is not a segment number or range like 1-5") from err
+    if any(s < 1 for s in result):
+        raise vol.Invalid("segments are numbered from 1")
+    return sorted(result)
+
+
+BASE = {vol.Required(ATTR_DEVICE_ID): vol.All(cv.ensure_list, [cv.string])}
+BRIGHTNESS = vol.All(vol.Coerce(int), vol.Range(min=0, max=255))
+COLORS = vol.All(cv.ensure_list, vol.Length(min=1), [color])
+
+SET_SEGMENTS_SCHEMA = vol.Schema(
+    {
+        **BASE,
+        vol.Required(ATTR_SEGMENTS): segment_list,
+        vol.Required(ATTR_RGB): color,
+        vol.Optional(ATTR_BRIGHTNESS, default=255): BRIGHTNESS,
+        vol.Optional(ATTR_TURN_ON, default=True): cv.boolean,
+    }
+)
+SET_PATTERN_SCHEMA = vol.Schema(
+    {
+        **BASE,
+        vol.Required(ATTR_COLORS): COLORS,
+        vol.Optional(ATTR_BLOCK, default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=56)),
+        vol.Optional(ATTR_SEGMENTS, default=[]): segment_list,
+        vol.Optional(ATTR_BRIGHTNESS, default=255): BRIGHTNESS,
+        vol.Optional(ATTR_TURN_ON, default=True): cv.boolean,
+    }
+)
+STREAM_LIGHTS_SCHEMA = vol.Schema(
+    {
+        **BASE,
+        vol.Required(ATTR_COLORS): COLORS,
+        vol.Optional(ATTR_BRIGHTNESS, default=255): BRIGHTNESS,
+        vol.Optional(ATTR_HOLD, default=True): cv.boolean,
+    }
+)
+STREAM_PATTERN_SCHEMA = STREAM_LIGHTS_SCHEMA.extend(
+    {vol.Optional(ATTR_BLOCK, default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=255))}
+)
+DEVICE_ONLY_SCHEMA = vol.Schema(BASE)
+
+RED, BLUE, WHITE = (255, 0, 0), (0, 0, 255), (255, 255, 255)
+AMBER, DIM = (255, 140, 0), (40, 40, 40)
+
+
+# --- services -------------------------------------------------------------------------------
+
+
+def _devices(hass: HomeAssistant, call: ServiceCall) -> list[GoveeEavesDevice]:
+    registry = dr.async_get(hass)
+    devices: list[GoveeEavesDevice] = []
+    for device_id in call.data[ATTR_DEVICE_ID]:
+        entry_device = registry.async_get(device_id)
+        if entry_device is None:
+            raise ServiceValidationError(f"Unknown device {device_id}")
+        for entry_id in entry_device.config_entries:
+            entry = hass.config_entries.async_get_entry(entry_id)
+            if entry and entry.domain == DOMAIN and hasattr(entry, "runtime_data"):
+                devices.append(entry.runtime_data)
+                break
+        else:
+            raise ServiceValidationError(
+                f"{entry_device.name_by_user or entry_device.name} "
+                "is not a Govee Eave Lights device"
+            )
+    return devices
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    async def set_segments(call: ServiceCall) -> None:
+        rgb = protocol.scale(call.data[ATTR_RGB], call.data[ATTR_BRIGHTNESS])
+        for dev in _devices(hass, call):
+            segs = call.data[ATTR_SEGMENTS] or list(range(1, dev.segment_count + 1))
+            await dev.async_set_segments(
+                {s: rgb for s in segs}, turn_on=call.data[ATTR_TURN_ON], wait=True
+            )
+
+    async def set_pattern(call: ServiceCall) -> None:
+        colors = [protocol.scale(c, call.data[ATTR_BRIGHTNESS]) for c in call.data[ATTR_COLORS]]
+        for dev in _devices(hass, call):
+            segs = call.data[ATTR_SEGMENTS] or list(range(1, dev.segment_count + 1))
+            dev.check_segments(segs)
+            painted = protocol.expand_pattern(colors, len(segs), call.data[ATTR_BLOCK])
+            await dev.async_set_segments(
+                dict(zip(segs, painted, strict=True)), turn_on=call.data[ATTR_TURN_ON], wait=True
+            )
+
+    async def identify_segments(call: ServiceCall) -> None:
+        """Segment 1 red, the last segment blue, white and amber between: count the bands."""
+        for dev in _devices(hass, call):
+            n = dev.segment_count
+            colors = {s: (WHITE if s % 2 else AMBER) for s in range(1, n + 1)}
+            colors[1] = RED
+            if n > 1:
+                colors[n] = BLUE
+            await dev.async_set_segments(colors, wait=True)
+
+    async def stream_lights(call: ServiceCall) -> None:
+        colors = [protocol.scale(c, call.data[ATTR_BRIGHTNESS]) for c in call.data[ATTR_COLORS]]
+        for dev in _devices(hass, call):
+            count = dev.check_stream()
+            frame = (colors + [(0, 0, 0)] * count)[:count]  # pad with off, or cut to the run
+            await dev.async_stream(frame, hold=call.data[ATTR_HOLD])
+
+    async def stream_pattern(call: ServiceCall) -> None:
+        colors = [protocol.scale(c, call.data[ATTR_BRIGHTNESS]) for c in call.data[ATTR_COLORS]]
+        for dev in _devices(hass, call):
+            count = dev.check_stream()
+            frame = protocol.expand_pattern(colors, count, call.data[ATTR_BLOCK])
+            await dev.async_stream(frame, hold=call.data[ATTR_HOLD])
+
+    async def identify_lights(call: ServiceCall) -> None:
+        """Light 1 red, the last light blue, dim white between. If red and blue are each a
+        single bulb at the very ends, the light count is right and streaming works."""
+        for dev in _devices(hass, call):
+            count = dev.check_stream()
+            frame = [DIM] * count
+            frame[0] = RED
+            if count > 1:
+                frame[-1] = BLUE
+            await dev.async_stream(frame, hold=True)
+
+    async def stream_stop(call: ServiceCall) -> None:
+        for dev in _devices(hass, call):
+            await dev.async_stream_stop()
+
+    for name, handler, schema in (
+        (SERVICE_SET_SEGMENTS, set_segments, SET_SEGMENTS_SCHEMA),
+        (SERVICE_SET_PATTERN, set_pattern, SET_PATTERN_SCHEMA),
+        (SERVICE_IDENTIFY_SEGMENTS, identify_segments, DEVICE_ONLY_SCHEMA),
+        (SERVICE_STREAM_LIGHTS, stream_lights, STREAM_LIGHTS_SCHEMA),
+        (SERVICE_STREAM_PATTERN, stream_pattern, STREAM_PATTERN_SCHEMA),
+        (SERVICE_IDENTIFY_LIGHTS, identify_lights, DEVICE_ONLY_SCHEMA),
+        (SERVICE_STREAM_STOP, stream_stop, DEVICE_ONLY_SCHEMA),
+    ):
+        hass.services.async_register(DOMAIN, name, _wrap(handler), schema=schema)
+    return True
+
+
+def _wrap(handler):
+    """Turn validation problems from the device into errors shown in the UI."""
+
+    async def run(call: ServiceCall) -> None:
+        try:
+            await handler(call)
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+
+    return run

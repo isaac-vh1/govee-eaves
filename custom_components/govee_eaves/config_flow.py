@@ -1,0 +1,131 @@
+"""Setup and options screens."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from typing import Any
+
+import voluptuous as vol
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.const import CONF_HOST, CONF_NAME
+from homeassistant.core import callback
+from homeassistant.helpers import selector
+
+from .const import (
+    CONF_LIGHTS,
+    CONF_MODEL,
+    CONF_REPEAT,
+    CONF_SEGMENT_ENTITIES,
+    CONF_SEGMENTS,
+    DEFAULT_MODEL,
+    DEFAULT_REPEAT,
+    DOMAIN,
+    MODELS,
+)
+from .protocol import MAX_SEGMENTS, MAX_STREAM_LIGHTS
+
+HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?)+$")
+
+
+def valid_host(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return bool(HOSTNAME.match(host))
+    return True
+
+
+def _number(lo: int, hi: int) -> selector.NumberSelector:
+    return selector.NumberSelector(
+        selector.NumberSelectorConfig(min=lo, max=hi, step=1, mode=selector.NumberSelectorMode.BOX)
+    )
+
+
+def counts_schema(segments: int, lights: int, entities: bool, repeat: int | None) -> vol.Schema:
+    fields: dict[Any, Any] = {
+        vol.Required(CONF_SEGMENTS, default=segments): _number(1, MAX_SEGMENTS),
+        vol.Required(CONF_LIGHTS, default=lights): _number(0, MAX_STREAM_LIGHTS),
+        vol.Required(CONF_SEGMENT_ENTITIES, default=entities): selector.BooleanSelector(),
+    }
+    if repeat is not None:
+        fields[vol.Required(CONF_REPEAT, default=repeat)] = _number(1, 5)
+    return vol.Schema(fields)
+
+
+def _ints(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: int(v) if isinstance(v, float) else v for k, v in data.items()}
+
+
+class GoveeEavesConfigFlow(ConfigFlow, domain=DOMAIN):
+    VERSION = 1
+
+    def __init__(self) -> None:
+        self._data: dict[str, Any] = {}
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            host = user_input[CONF_HOST].strip()
+            if not valid_host(host):
+                errors[CONF_HOST] = "invalid_host"
+            else:
+                await self.async_set_unique_id(host.lower())
+                self._abort_if_unique_id_configured()
+                self._data = {**user_input, CONF_HOST: host}
+                return await self.async_step_counts()
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOST): str,
+                    vol.Required(CONF_NAME, default="Eave lights"): str,
+                    vol.Required(CONF_MODEL, default=DEFAULT_MODEL): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[
+                                selector.SelectOptionDict(value=k, label=f"{k}: {v['label']}"
+                                                          if k != "OTHER" else v["label"])
+                                for k, v in MODELS.items()
+                            ],
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_counts(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            data = {**self._data, **_ints(user_input)}
+            return self.async_create_entry(title=data.pop(CONF_NAME), data=data)
+
+        model = MODELS[self._data[CONF_MODEL]]
+        return self.async_show_form(
+            step_id="counts",
+            data_schema=counts_schema(model["segments"], model["lights"], True, None),
+            description_placeholders={"model": model["label"]},
+        )
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        return GoveeEavesOptionsFlow()
+
+
+class GoveeEavesOptionsFlow(OptionsFlow):
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            return self.async_create_entry(data=_ints(user_input))
+
+        current = {**self.config_entry.data, **self.config_entry.options}
+        return self.async_show_form(
+            step_id="init",
+            data_schema=counts_schema(
+                int(current[CONF_SEGMENTS]),
+                int(current.get(CONF_LIGHTS, 0)),
+                bool(current.get(CONF_SEGMENT_ENTITIES, True)),
+                int(current.get(CONF_REPEAT, DEFAULT_REPEAT)),
+            ),
+        )

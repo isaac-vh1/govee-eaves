@@ -1,0 +1,128 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Govee lights on your network",
+        "description": "Turn on LAN Control for these lights in the Govee Home app first. Give the controller a fixed IP address in your router so it doesn't move.",
+        "data": {
+          "host": "IP address",
+          "name": "Name",
+          "model": "Model"
+        },
+        "data_description": {
+          "host": "The controller's address, e.g. 192.168.1.50. The Govee app shows it under the device's settings, or check your router's device list.",
+          "model": "Look for the model number on the box or the control box. The Elite from Costco is the H705F."
+        }
+      },
+      "counts": {
+        "title": "Segments and lights",
+        "description": "Suggested numbers for the {model}. They're a starting point: after setup, run the Identify segments and Identify lights actions and adjust them in the options if they don't match.",
+        "data": {
+          "segments": "Segments",
+          "lights": "Lights (bulbs)",
+          "segment_entities": "Create a light entity for each segment"
+        },
+        "data_description": {
+          "segments": "How many groups the controller colors separately, like the segment picker in the Govee app.",
+          "lights": "Number of bulbs on this controller, for the bulb-by-bulb actions. 0 turns them off."
+        }
+      }
+    },
+    "error": {
+      "invalid_host": "That isn't a valid IP address or host name."
+    },
+    "abort": {
+      "already_configured": "These lights are already set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Segments and lights",
+        "data": {
+          "segments": "Segments",
+          "lights": "Lights (bulbs)",
+          "segment_entities": "Create a light entity for each segment",
+          "repeat": "Send each command this many times"
+        },
+        "data_description": {
+          "repeat": "Govee controllers miss some network packets. Raise this if segments sometimes don't change; lower it if changes feel slow."
+        }
+      }
+    }
+  },
+  "entity": {
+    "light": {
+      "segment": {
+        "name": "Segment {number}"
+      }
+    }
+  },
+  "services": {
+    "set_segments": {
+      "name": "Set segments",
+      "description": "Color one or more segments.",
+      "fields": {
+        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." },
+        "segments": { "name": "Segments", "description": "Segment numbers, from 1: a list, or text such as \"1-5, 8\" or \"all\"." },
+        "rgb_color": { "name": "Color", "description": "The color, as [r, g, b], #rrggbb or a name such as red." },
+        "brightness": { "name": "Brightness", "description": "0 to 255. Scales the color." },
+        "turn_on": { "name": "Turn on", "description": "Switch the lights on first if they're off." }
+      }
+    },
+    "set_pattern": {
+      "name": "Set pattern",
+      "description": "Repeat a list of colors along the segments, such as red, green, red, green.",
+      "fields": {
+        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." },
+        "colors": { "name": "Colors", "description": "Colors in order, each as a name, #rrggbb or [r, g, b]." },
+        "block": { "name": "Segments per color", "description": "How many segments in a row get each color." },
+        "segments": { "name": "Segments", "description": "Only paint these segments. Leave empty for all." },
+        "brightness": { "name": "Brightness", "description": "0 to 255. Scales every color." },
+        "turn_on": { "name": "Turn on", "description": "Switch the lights on first if they're off." }
+      }
+    },
+    "identify_segments": {
+      "name": "Identify segments",
+      "description": "Segment 1 red, the last segment blue, white and amber bands between. Count the bands to check the segment count.",
+      "fields": {
+        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." }
+      }
+    },
+    "stream_lights": {
+      "name": "Stream lights",
+      "description": "Set every bulb separately: one color per bulb, from bulb 1.",
+      "fields": {
+        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." },
+        "colors": { "name": "Colors", "description": "One color per bulb. A short list leaves the rest off; extra colors are ignored." },
+        "brightness": { "name": "Brightness", "description": "0 to 255. Scales every color." },
+        "hold": { "name": "Hold", "description": "Keep resending the picture so it stays until Stop streaming." }
+      }
+    },
+    "stream_pattern": {
+      "name": "Stream pattern",
+      "description": "Repeat a list of colors bulb by bulb, such as red, white, red, white.",
+      "fields": {
+        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." },
+        "colors": { "name": "Colors", "description": "Colors in order." },
+        "block": { "name": "Bulbs per color", "description": "How many bulbs in a row get each color." },
+        "brightness": { "name": "Brightness", "description": "0 to 255. Scales every color." },
+        "hold": { "name": "Hold", "description": "Keep resending the picture so it stays until Stop streaming." }
+      }
+    },
+    "identify_lights": {
+      "name": "Identify lights",
+      "description": "Bulb 1 red, the last bulb blue, dim white between. If red and blue are single bulbs at the very ends, streaming works and the bulb count is right.",
+      "fields": {
+        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." }
+      }
+    },
+    "stream_stop": {
+      "name": "Stop streaming",
+      "description": "Leave light-by-light mode and go back to normal.",
+      "fields": {
+        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." }
+      }
+    }
+  }
+}
