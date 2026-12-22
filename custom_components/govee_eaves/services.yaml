@@ -135,6 +135,55 @@ identify_lights:
           integration: govee_eaves
           multiple: true
 
+stream_effect:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: govee_eaves
+          multiple: true
+    effect:
+      required: true
+      default: candy_cane
+      selector:
+        select:
+          translation_key: effect
+          options:
+            - chase
+            - twinkle
+            - color_wipe
+            - candy_cane
+    colors:
+      example: '["red", "white"]'
+      selector:
+        object:
+    speed:
+      default: 5
+      selector:
+        number:
+          min: 0.2
+          max: 25
+          step: 0.1
+          unit_of_measurement: steps/s
+    block:
+      example: 3
+      selector:
+        number:
+          min: 1
+          max: 255
+          mode: box
+    brightness:
+      default: 255
+      selector:
+        number:
+          min: 0
+          max: 255
+    reverse:
+      default: false
+      selector:
+        boolean:
+
 stream_stop:
   fields:
     device_id:

@@ -20,11 +20,16 @@
         "data": {
           "segments": "Segments",
           "lights": "Lights (bulbs)",
-          "segment_entities": "Create a light entity for each segment"
+          "segment_entities": "Also create a light for each segment",
+          "follow_entity": "Light to follow",
+          "hide_followed": "Hide the followed light"
         },
         "data_description": {
           "segments": "How many groups the controller colors separately, like the segment picker in the Govee app.",
-          "lights": "Number of bulbs on this controller, for the bulb-by-bulb actions. 0 turns them off."
+          "lights": "Number of bulbs on this controller, for the bulb-by-bulb actions. 0 turns them off.",
+          "follow_entity": "The same lights added through Matter (updates right away) or Govee lights local (updates about every 30 seconds). Following keeps on/off, brightness and color right when something else changes the lights.",
+          "hide_followed": "So only one light shows for this run. It keeps working in the background.",
+          "segment_entities": "Off shows one light for the whole run. The segment actions work either way."
         }
       }
     },
@@ -42,11 +47,16 @@
         "data": {
           "segments": "Segments",
           "lights": "Lights (bulbs)",
-          "segment_entities": "Create a light entity for each segment",
-          "repeat": "Send each command this many times"
+          "segment_entities": "Also create a light for each segment",
+          "repeat": "Send each command this many times",
+          "follow_entity": "Light to follow",
+          "hide_followed": "Hide the followed light"
         },
         "data_description": {
-          "repeat": "Govee controllers miss some network packets. Raise this if segments sometimes don't change; lower it if changes feel slow."
+          "repeat": "Govee controllers miss some network packets. Raise this if segments sometimes don't change; lower it if changes feel slow.",
+          "follow_entity": "The same lights added through Matter (updates right away) or Govee lights local (updates about every 30 seconds). Following keeps on/off, brightness and color right when something else changes the lights.",
+          "hide_followed": "So only one light shows for this run. It keeps working in the background.",
+          "segment_entities": "Off shows one light for the whole run. The segment actions work either way."
         }
       }
     }
@@ -63,65 +73,178 @@
       "name": "Set segments",
       "description": "Color one or more segments.",
       "fields": {
-        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." },
-        "segments": { "name": "Segments", "description": "Segment numbers, from 1: a list, or text such as \"1-5, 8\" or \"all\"." },
-        "rgb_color": { "name": "Color", "description": "The color, as [r, g, b], #rrggbb or a name such as red." },
-        "brightness": { "name": "Brightness", "description": "0 to 255. Scales the color." },
-        "turn_on": { "name": "Turn on", "description": "Switch the lights on first if they're off." }
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        },
+        "segments": {
+          "name": "Segments",
+          "description": "Segment numbers, from 1: a list, or text such as \"1-5, 8\" or \"all\"."
+        },
+        "rgb_color": {
+          "name": "Color",
+          "description": "The color, as [r, g, b], #rrggbb or a name such as red."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "0 to 255. Scales the color."
+        },
+        "turn_on": {
+          "name": "Turn on",
+          "description": "Switch the lights on first if they're off."
+        }
       }
     },
     "set_pattern": {
       "name": "Set pattern",
       "description": "Repeat a list of colors along the segments, such as red, green, red, green.",
       "fields": {
-        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." },
-        "colors": { "name": "Colors", "description": "Colors in order, each as a name, #rrggbb or [r, g, b]." },
-        "block": { "name": "Segments per color", "description": "How many segments in a row get each color." },
-        "segments": { "name": "Segments", "description": "Only paint these segments. Leave empty for all." },
-        "brightness": { "name": "Brightness", "description": "0 to 255. Scales every color." },
-        "turn_on": { "name": "Turn on", "description": "Switch the lights on first if they're off." }
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        },
+        "colors": {
+          "name": "Colors",
+          "description": "Colors in order, each as a name, #rrggbb or [r, g, b]."
+        },
+        "block": {
+          "name": "Segments per color",
+          "description": "How many segments in a row get each color."
+        },
+        "segments": {
+          "name": "Segments",
+          "description": "Only paint these segments. Leave empty for all."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "0 to 255. Scales every color."
+        },
+        "turn_on": {
+          "name": "Turn on",
+          "description": "Switch the lights on first if they're off."
+        }
       }
     },
     "identify_segments": {
       "name": "Identify segments",
       "description": "Segment 1 red, the last segment blue, white and amber bands between. Count the bands to check the segment count.",
       "fields": {
-        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." }
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        }
       }
     },
     "stream_lights": {
       "name": "Stream lights",
       "description": "Set every bulb separately: one color per bulb, from bulb 1.",
       "fields": {
-        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." },
-        "colors": { "name": "Colors", "description": "One color per bulb. A short list leaves the rest off; extra colors are ignored." },
-        "brightness": { "name": "Brightness", "description": "0 to 255. Scales every color." },
-        "hold": { "name": "Hold", "description": "Keep resending the picture so it stays until Stop streaming." }
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        },
+        "colors": {
+          "name": "Colors",
+          "description": "One color per bulb. A short list leaves the rest off; extra colors are ignored."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "0 to 255. Scales every color."
+        },
+        "hold": {
+          "name": "Hold",
+          "description": "Keep resending the picture so it stays until Stop streaming."
+        }
       }
     },
     "stream_pattern": {
       "name": "Stream pattern",
       "description": "Repeat a list of colors bulb by bulb, such as red, white, red, white.",
       "fields": {
-        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." },
-        "colors": { "name": "Colors", "description": "Colors in order." },
-        "block": { "name": "Bulbs per color", "description": "How many bulbs in a row get each color." },
-        "brightness": { "name": "Brightness", "description": "0 to 255. Scales every color." },
-        "hold": { "name": "Hold", "description": "Keep resending the picture so it stays until Stop streaming." }
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        },
+        "colors": {
+          "name": "Colors",
+          "description": "Colors in order."
+        },
+        "block": {
+          "name": "Bulbs per color",
+          "description": "How many bulbs in a row get each color."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "0 to 255. Scales every color."
+        },
+        "hold": {
+          "name": "Hold",
+          "description": "Keep resending the picture so it stays until Stop streaming."
+        }
       }
     },
     "identify_lights": {
       "name": "Identify lights",
       "description": "Bulb 1 red, the last bulb blue, dim white between. If red and blue are single bulbs at the very ends, streaming works and the bulb count is right.",
       "fields": {
-        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." }
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        }
+      }
+    },
+    "stream_effect": {
+      "name": "Stream effect",
+      "description": "Animate the bulbs: chase, twinkle, color wipe or candy cane scroll. Runs until Stop streaming, a segment change or another streaming action.",
+      "fields": {
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        },
+        "effect": {
+          "name": "Effect",
+          "description": "Which animation to run."
+        },
+        "colors": {
+          "name": "Colors",
+          "description": "Colors to use. Leave empty for the effect's own colors. For twinkle, the first color is the background and the rest sparkle."
+        },
+        "speed": {
+          "name": "Speed",
+          "description": "Steps per second. One step moves a chase or scroll by one bulb."
+        },
+        "block": {
+          "name": "Bulbs per color",
+          "description": "Size of each stripe, chase group, wipe step or twinkle. Leave empty for the effect's default."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "0 to 255. Scales every color."
+        },
+        "reverse": {
+          "name": "Reverse",
+          "description": "Run from the last bulb towards bulb 1."
+        }
       }
     },
     "stream_stop": {
       "name": "Stop streaming",
       "description": "Leave light-by-light mode and go back to normal.",
       "fields": {
-        "device_id": { "name": "Lights", "description": "The Govee Eave Lights device(s)." }
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        }
+      }
+    }
+  },
+  "selector": {
+    "effect": {
+      "options": {
+        "chase": "Chase",
+        "twinkle": "Twinkle",
+        "color_wipe": "Color wipe",
+        "candy_cane": "Candy cane scroll"
       }
     }
   }

@@ -9,10 +9,15 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.const import CONF_HOST, CONF_NAME
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
+from . import set_hidden
 from .const import (
+    BUILTIN_DOMAIN,
+    CONF_FOLLOW,
+    CONF_HIDE_FOLLOWED,
     CONF_LIGHTS,
     CONF_MODEL,
     CONF_REPEAT,
@@ -21,6 +26,7 @@ from .const import (
     DEFAULT_MODEL,
     DEFAULT_REPEAT,
     DOMAIN,
+    MATTER_DOMAIN,
     MODELS,
 )
 from .protocol import MAX_SEGMENTS, MAX_STREAM_LIGHTS
@@ -42,10 +48,38 @@ def _number(lo: int, hi: int) -> selector.NumberSelector:
     )
 
 
-def counts_schema(segments: int, lights: int, entities: bool, repeat: int | None) -> vol.Schema:
+def only_builtin_light(hass: HomeAssistant) -> str | None:
+    """The built-in integration's light, when there is exactly one to choose from."""
+    lights = [
+        ent.entity_id
+        for ent in er.async_get(hass).entities.values()
+        if ent.platform == BUILTIN_DOMAIN and ent.domain == "light"
+    ]
+    return lights[0] if len(lights) == 1 else None
+
+
+def counts_schema(
+    segments: int,
+    lights: int,
+    entities: bool,
+    follow: str | None,
+    hide: bool,
+    repeat: int | None,
+) -> vol.Schema:
     fields: dict[Any, Any] = {
         vol.Required(CONF_SEGMENTS, default=segments): _number(1, MAX_SEGMENTS),
         vol.Required(CONF_LIGHTS, default=lights): _number(0, MAX_STREAM_LIGHTS),
+        vol.Optional(
+            CONF_FOLLOW, description={"suggested_value": follow}
+        ): selector.EntitySelector(
+            selector.EntitySelectorConfig(
+                filter=[
+                    {"domain": "light", "integration": MATTER_DOMAIN},
+                    {"domain": "light", "integration": BUILTIN_DOMAIN},
+                ]
+            )
+        ),
+        vol.Required(CONF_HIDE_FOLLOWED, default=hide): selector.BooleanSelector(),
         vol.Required(CONF_SEGMENT_ENTITIES, default=entities): selector.BooleanSelector(),
     }
     if repeat is not None:
@@ -53,8 +87,9 @@ def counts_schema(segments: int, lights: int, entities: bool, repeat: int | None
     return vol.Schema(fields)
 
 
-def _ints(data: dict[str, Any]) -> dict[str, Any]:
-    return {k: int(v) if isinstance(v, float) else v for k, v in data.items()}
+def _clean(data: dict[str, Any]) -> dict[str, Any]:
+    """Whole numbers as ints, and an emptied "follow" field as None so it stays empty."""
+    return {CONF_FOLLOW: None} | {k: int(v) if isinstance(v, float) else v for k, v in data.items()}
 
 
 class GoveeEavesConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -98,13 +133,20 @@ class GoveeEavesConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_counts(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if user_input is not None:
-            data = {**self._data, **_ints(user_input)}
+            data = {**self._data, **_clean(user_input)}
             return self.async_create_entry(title=data.pop(CONF_NAME), data=data)
 
         model = MODELS[self._data[CONF_MODEL]]
         return self.async_show_form(
             step_id="counts",
-            data_schema=counts_schema(model["segments"], model["lights"], True, None),
+            data_schema=counts_schema(
+                model["segments"],
+                model["lights"],
+                False,
+                only_builtin_light(self.hass),
+                True,
+                None,
+            ),
             description_placeholders={"model": model["label"]},
         )
 
@@ -116,16 +158,22 @@ class GoveeEavesConfigFlow(ConfigFlow, domain=DOMAIN):
 
 class GoveeEavesOptionsFlow(OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        if user_input is not None:
-            return self.async_create_entry(data=_ints(user_input))
-
         current = {**self.config_entry.data, **self.config_entry.options}
+        if user_input is not None:
+            data = _clean(user_input)
+            old = current.get(CONF_FOLLOW)
+            if old and old != data[CONF_FOLLOW]:
+                set_hidden(self.hass, old, False)
+            return self.async_create_entry(data=data)
+
         return self.async_show_form(
             step_id="init",
             data_schema=counts_schema(
                 int(current[CONF_SEGMENTS]),
                 int(current.get(CONF_LIGHTS, 0)),
-                bool(current.get(CONF_SEGMENT_ENTITIES, True)),
+                bool(current.get(CONF_SEGMENT_ENTITIES, False)),
+                current.get(CONF_FOLLOW, only_builtin_light(self.hass)),
+                bool(current.get(CONF_HIDE_FOLLOWED, True)),
                 int(current.get(CONF_REPEAT, DEFAULT_REPEAT)),
             ),
         )

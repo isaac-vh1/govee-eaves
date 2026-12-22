@@ -99,7 +99,7 @@ async def test_config_flow(hass: HomeAssistant) -> None:
 async def test_options_shrink_segments(hass: HomeAssistant, controller) -> None:
     entry = await setup(hass)
     registry = er.async_get(hass)
-    assert len(er.async_entries_for_config_entry(registry, entry.entry_id)) == 27
+    assert len(er.async_entries_for_config_entry(registry, entry.entry_id)) == 28  # and the main light
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
@@ -108,7 +108,7 @@ async def test_options_shrink_segments(hass: HomeAssistant, controller) -> None:
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
-    assert len(er.async_entries_for_config_entry(registry, entry.entry_id)) == 10
+    assert len(er.async_entries_for_config_entry(registry, entry.entry_id)) == 11
     assert entry.runtime_data.segment_count == 10
 
 

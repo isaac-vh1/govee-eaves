@@ -8,14 +8,15 @@ controllers send their replies, so it can run next to Home Assistant's built-in
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
 from . import protocol
-from .const import COALESCE_DELAY, SEND_GAP, STREAM_KEEPALIVE
+from .const import COALESCE_DELAY, FOLLOW_SETTLE, SEND_GAP, STREAM_KEEPALIVE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,6 +47,13 @@ class GoveeEavesDevice:
             seg: None for seg in range(1, segments + 1)
         }
         self.streaming = False
+        # The whole run, for the main light entity.
+        self.power = False
+        self.brightness = 255
+        self.rgb: protocol.RGB = (255, 255, 255)
+        self._before_off: dict[int, protocol.RGB | None] | None = None
+        self._last_command = float("-inf")
+        self.follow_settle = FOLLOW_SETTLE
         self._transport: asyncio.DatagramTransport | None = None
         self._listeners: list[CALLBACK_TYPE] = []
         self._pending: dict[int, protocol.RGB] = {}
@@ -54,6 +62,8 @@ class GoveeEavesDevice:
         self._send_lock = asyncio.Lock()
         self._keepalive: asyncio.Task | None = None
         self._last_frame: bytes | None = None
+        self.effect: str | None = None  # name of the running effect, if any
+        self._effect_task: asyncio.Task | None = None
 
     # --- lifecycle ---------------------------------------------------------------------
 
@@ -68,6 +78,7 @@ class GoveeEavesDevice:
             self._flush_handle.cancel()
             self._flush_handle = None
         self._cancel_keepalive()
+        await self._async_cancel_effect()
         if self._transport:
             self._transport.close()
             self._transport = None
@@ -93,6 +104,7 @@ class GoveeEavesDevice:
     async def _send(self, messages: Sequence[bytes], repeat: int | None = None) -> None:
         if self._transport is None:
             raise HomeAssistantError("Govee Eave Lights is not started")
+        self._last_command = self.hass.loop.time()
         async with self._send_lock:
             for _ in range(repeat or self.repeat):
                 for message in messages:
@@ -104,8 +116,68 @@ class GoveeEavesDevice:
                         ) from err
                     await asyncio.sleep(SEND_GAP)
 
+    # --- the whole run -------------------------------------------------------------------
+
     async def async_turn_on(self) -> None:
+        self._mark_power(True)
+        self._notify()
         await self._send([protocol.turn_message(True)])
+
+    async def async_turn_off(self) -> None:
+        self._drop_pending()
+        if self.streaming:
+            await self.async_stream_stop()
+        self._mark_power(False)
+        self._notify()
+        await self._send([protocol.turn_message(False)])
+
+    async def async_set_brightness(self, brightness: int) -> None:
+        """0-255, on top of whatever is showing."""
+        self.brightness = brightness
+        self._notify()
+        await self._send([protocol.brightness_message(round(brightness / 255 * 100))])
+
+    async def async_set_solid(self, rgb: Sequence[int]) -> None:
+        self.rgb = protocol.clamp_rgb(rgb)
+        await self.async_set_segments(dict.fromkeys(self.segment_colors, self.rgb), wait=True)
+
+    def _mark_power(self, on: bool) -> None:
+        """Off shows every segment off; back on, the controller resumes its last look."""
+        if on and not self.power and self._before_off is not None:
+            self.segment_colors = self._before_off
+        elif not on and self.power:
+            self._before_off = dict(self.segment_colors)
+            self.segment_colors = dict.fromkeys(self.segment_colors, (0, 0, 0))
+        if on:
+            self._before_off = None
+        self.power = on
+
+    def _drop_pending(self) -> None:
+        if self._flush_handle:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        self._pending = {}
+        self._pending_turn_on = False
+
+    async def async_reported(
+        self, on: bool, brightness: int | None, rgb: Sequence[int] | None
+    ) -> None:
+        """Take over a state the followed light got from the controller. ``rgb`` is
+        only given when the color changed."""
+        settled = self.hass.loop.time() - self._last_command > self.follow_settle
+        if not on and self.power and self.streaming:
+            # Switched off elsewhere: stop animating, without switching anything back on.
+            await self.async_stream_stop()
+        if on != self.power:
+            self._mark_power(on)
+        if on and brightness is not None:
+            self.brightness = brightness
+        # Black is what "no single color" looks like. While streaming, the report can't
+        # describe what's showing.
+        if on and rgb and any(rgb) and settled and not self.streaming:
+            self.rgb = protocol.clamp_rgb(rgb)
+            self.segment_colors = dict.fromkeys(self.segment_colors, self.rgb)
+        self._notify()
 
     # --- segments ------------------------------------------------------------------------
 
@@ -130,6 +202,8 @@ class GoveeEavesDevice:
         self.check_segments(list(colors))
         if self.streaming:
             await self.async_stream_stop()
+        if turn_on:
+            self._mark_power(True)
         for seg, rgb in colors.items():
             color = protocol.clamp_rgb(rgb)
             self._pending[seg] = color
@@ -185,12 +259,14 @@ class GoveeEavesDevice:
         controller may drop back to its normal mode when frames stop coming."""
         frame = protocol.razer_frame(colors)
         self._cancel_keepalive()
+        await self._async_cancel_effect()
         if not self.streaming:
             await self._send([protocol.turn_message(True)])
             # Enter streaming mode with a few copies, since UDP can drop one. This is only
             # done when entering: re-sending it mid-stream may cause a visible blink.
             await self._send([protocol.razer_message(protocol.RAZER_ON)], repeat=3)
             self.streaming = True
+        self._mark_power(True)
         self._last_frame = frame
         await self._send([protocol.razer_message(frame)])
         for seg in self.segment_colors:
@@ -214,8 +290,57 @@ class GoveeEavesDevice:
             self._keepalive.cancel()
             self._keepalive = None
 
+    # --- effects (a new streamed frame every step) ---------------------------------------
+
+    async def async_start_effect(
+        self, name: str, frames: Iterator[Sequence[Sequence[int]]], interval: float
+    ) -> None:
+        """Show the first frame now, then keep sending one frame per ``interval`` seconds in
+        the background until streaming stops, a segment is set or something else streams."""
+        first = [protocol.clamp_rgb(c) for c in next(frames)]
+        protocol.razer_frame(first)  # raise bad input here, not in the background
+        await self.async_stream(first, hold=False)
+        self.effect = name
+        self._effect_task = self.hass.async_create_background_task(
+            self._run_effect(frames, interval), f"govee_eaves effect {name} {self.host}"
+        )
+        self._notify()
+
+    async def _run_effect(
+        self, frames: Iterator[Sequence[Sequence[int]]], interval: float
+    ) -> None:
+        loop = self.hass.loop
+        due = loop.time()
+        failures = 0
+        try:
+            while self.streaming:
+                due += interval
+                await asyncio.sleep(max(0.0, due - loop.time()))
+                if loop.time() - due > interval:
+                    due = loop.time()  # fell behind (slow sends): don't try to catch up
+                message = protocol.razer_message(protocol.razer_frame(next(frames)))
+                try:
+                    # Once: the next frame follows soon anyway, and repeats would slow it.
+                    await self._send([message], repeat=1)
+                    failures = 0
+                except HomeAssistantError as err:
+                    failures += 1
+                    if failures in (1, 50):
+                        _LOGGER.warning("Effect frames are not getting through: %s", err)
+        finally:
+            self.effect = None
+
+    async def _async_cancel_effect(self) -> None:
+        task, self._effect_task = self._effect_task, None
+        if task and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self.effect = None
+
     async def async_stream_stop(self) -> None:
         self._cancel_keepalive()
+        await self._async_cancel_effect()
         self._last_frame = None
         was_streaming, self.streaming = self.streaming, False
         # If the exit command never arrives the controller stays in streaming mode, so

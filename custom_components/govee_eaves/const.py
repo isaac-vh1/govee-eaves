@@ -10,10 +10,19 @@ CONF_SEGMENTS = "segments"
 CONF_LIGHTS = "lights"
 CONF_SEGMENT_ENTITIES = "segment_entities"
 CONF_REPEAT = "repeat"
+CONF_FOLLOW = "follow_entity"
+CONF_HIDE_FOLLOWED = "hide_followed"
+
+MATTER_DOMAIN = "matter"
+BUILTIN_DOMAIN = "govee_light_local"  # Home Assistant's own "Govee lights local"
 
 DEFAULT_REPEAT = 2  # Govee controllers drop UDP packets; each command goes out this many times
 SEND_GAP = 0.04  # seconds between repeats and between packets
 COALESCE_DELAY = 0.08  # seconds to gather segment changes (e.g. a light group) into one send
+# The built-in integration polls every 30 s. For this long after a command, a color it reports
+# is taken as the result of that command, not as a change made somewhere else.
+FOLLOW_SETTLE = 45.0
+FOLLOW_SETTLE_MATTER = 5.0  # Matter lights report changes right away
 STREAM_KEEPALIVE = 2.0  # seconds between resends of a held stream frame
 
 # Model -> suggested (segments, lights). The H705E (100 ft) is confirmed on a real set:
@@ -33,6 +42,7 @@ SERVICE_STREAM_LIGHTS = "stream_lights"
 SERVICE_STREAM_PATTERN = "stream_pattern"
 SERVICE_IDENTIFY_LIGHTS = "identify_lights"
 SERVICE_STREAM_STOP = "stream_stop"
+SERVICE_STREAM_EFFECT = "stream_effect"
 
 ATTR_DEVICE_ID = "device_id"
 ATTR_SEGMENTS = "segments"
@@ -42,3 +52,6 @@ ATTR_BLOCK = "block"
 ATTR_BRIGHTNESS = "brightness"
 ATTR_HOLD = "hold"
 ATTR_TURN_ON = "turn_on"
+ATTR_EFFECT = "effect"
+ATTR_SPEED = "speed"
+ATTR_REVERSE = "reverse"

@@ -1,13 +1,18 @@
 {
   "domain": "govee_eaves",
   "name": "Govee Eave Lights",
-  "codeowners": [],
+  "after_dependencies": [
+    "govee_light_local"
+  ],
+  "codeowners": [
+    "@isaac-vh1"
+  ],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/OWNER/govee-eaves",
+  "documentation": "https://github.com/isaac-vh1/govee-eaves",
   "integration_type": "device",
   "iot_class": "assumed_state",
-  "issue_tracker": "https://github.com/OWNER/govee-eaves/issues",
+  "issue_tracker": "https://github.com/isaac-vh1/govee-eaves/issues",
   "requirements": [],
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

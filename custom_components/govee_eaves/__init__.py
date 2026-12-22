@@ -6,25 +6,33 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.components.light import ATTR_BRIGHTNESS as LIGHT_BRIGHTNESS
+from homeassistant.components.light import ATTR_RGB_COLOR
+from homeassistant.const import CONF_HOST, STATE_OFF, STATE_ON, Platform
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, ServiceCall, State
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import color as color_util
 
-from . import protocol
+from . import effects, protocol
 from .const import (
     ATTR_BLOCK,
     ATTR_BRIGHTNESS,
     ATTR_COLORS,
     ATTR_DEVICE_ID,
+    ATTR_EFFECT,
     ATTR_HOLD,
+    ATTR_REVERSE,
     ATTR_RGB,
     ATTR_SEGMENTS,
+    ATTR_SPEED,
     ATTR_TURN_ON,
+    CONF_FOLLOW,
+    CONF_HIDE_FOLLOWED,
     CONF_LIGHTS,
     CONF_MODEL,
     CONF_REPEAT,
@@ -32,12 +40,15 @@ from .const import (
     CONF_SEGMENTS,
     DEFAULT_REPEAT,
     DOMAIN,
+    FOLLOW_SETTLE_MATTER,
     MANUFACTURER,
+    MATTER_DOMAIN,
     MODELS,
     SERVICE_IDENTIFY_LIGHTS,
     SERVICE_IDENTIFY_SEGMENTS,
     SERVICE_SET_PATTERN,
     SERVICE_SET_SEGMENTS,
+    SERVICE_STREAM_EFFECT,
     SERVICE_STREAM_LIGHTS,
     SERVICE_STREAM_PATTERN,
     SERVICE_STREAM_STOP,
@@ -79,14 +90,60 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
         name=entry.title,
     )
     _remove_stale_segments(hass, entry, device.segment_count)
+    await _follow_light(hass, entry, device)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
+async def _follow_light(
+    hass: HomeAssistant, entry: GoveeEavesConfigEntry, device: GoveeEavesDevice
+) -> None:
+    """Keep the main light in step with another integration's light for the same controller
+    (Matter or "Govee lights local"), which knows the real on/off, brightness and color."""
+    if not (followed := entry_option(entry, CONF_FOLLOW)):
+        return
+    registered = er.async_get(hass).async_get(followed)
+    if registered and registered.platform == MATTER_DOMAIN:
+        device.follow_settle = FOLLOW_SETTLE_MATTER
+    set_hidden(hass, followed, entry_option(entry, CONF_HIDE_FOLLOWED, False))
+
+    async def apply(new: State | None, old: State | None) -> None:
+        if new is None or new.state not in (STATE_ON, STATE_OFF):
+            return  # unavailable: keep what we had
+        rgb = new.attributes.get(ATTR_RGB_COLOR)
+        if old is not None and rgb == old.attributes.get(ATTR_RGB_COLOR):
+            rgb = None
+        await device.async_reported(
+            new.state == STATE_ON, new.attributes.get(LIGHT_BRIGHTNESS), rgb
+        )
+
+    async def changed(event: Event[EventStateChangedData]) -> None:
+        await apply(event.data["new_state"], event.data["old_state"])
+
+    await apply(hass.states.get(followed), None)
+    entry.async_on_unload(async_track_state_change_event(hass, [followed], changed))
+
+
+def set_hidden(hass: HomeAssistant, entity_id: str, hidden: bool) -> None:
+    """Hide or show the followed light. One the user hid themselves is left alone."""
+    registry = er.async_get(hass)
+    if (followed := registry.async_get(entity_id)) is None:
+        return
+    if hidden and followed.hidden_by is None:
+        registry.async_update_entity(entity_id, hidden_by=er.RegistryEntryHider.INTEGRATION)
+    elif not hidden and followed.hidden_by is er.RegistryEntryHider.INTEGRATION:
+        registry.async_update_entity(entity_id, hidden_by=None)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    if followed := entry_option(entry, CONF_FOLLOW):
+        set_hidden(hass, followed, False)
+
+
 def _remove_stale_segments(hass: HomeAssistant, entry: ConfigEntry, count: int) -> None:
     """Drop segment entities past the segment count, or all of them when switched off."""
-    keep = count if entry_option(entry, CONF_SEGMENT_ENTITIES, True) else 0
+    keep = count if entry_option(entry, CONF_SEGMENT_ENTITIES, False) else 0
     registry = er.async_get(hass)
     prefix = f"{entry.entry_id}_segment_"
     for ent in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -210,6 +267,19 @@ STREAM_LIGHTS_SCHEMA = vol.Schema(
 STREAM_PATTERN_SCHEMA = STREAM_LIGHTS_SCHEMA.extend(
     {vol.Optional(ATTR_BLOCK, default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=255))}
 )
+STREAM_EFFECT_SCHEMA = vol.Schema(
+    {
+        **BASE,
+        vol.Required(ATTR_EFFECT): vol.In(list(effects.EFFECTS)),
+        vol.Optional(ATTR_COLORS): COLORS,
+        vol.Optional(ATTR_SPEED, default=5): vol.All(
+            vol.Coerce(float), vol.Range(min=0.2, max=25)
+        ),
+        vol.Optional(ATTR_BLOCK): vol.All(vol.Coerce(int), vol.Range(min=1, max=255)),
+        vol.Optional(ATTR_BRIGHTNESS, default=255): BRIGHTNESS,
+        vol.Optional(ATTR_REVERSE, default=False): cv.boolean,
+    }
+)
 DEVICE_ONLY_SCHEMA = vol.Schema(BASE)
 
 RED, BLUE, WHITE = (255, 0, 0), (0, 0, 255), (255, 255, 255)
@@ -293,6 +363,22 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 frame[-1] = BLUE
             await dev.async_stream(frame, hold=True)
 
+    async def stream_effect(call: ServiceCall) -> None:
+        """Start an animation. It runs in the background until Stop streaming, a segment
+        change, or another streaming action."""
+        name = call.data[ATTR_EFFECT]
+        colors = call.data.get(ATTR_COLORS) or effects.DEFAULT_COLORS[name]
+        colors = [protocol.scale(c, call.data[ATTR_BRIGHTNESS]) for c in colors]
+        for dev in _devices(hass, call):
+            frames = effects.make_effect(
+                name,
+                dev.check_stream(),
+                colors,
+                call.data.get(ATTR_BLOCK),
+                call.data[ATTR_REVERSE],
+            )
+            await dev.async_start_effect(name, frames, 1 / call.data[ATTR_SPEED])
+
     async def stream_stop(call: ServiceCall) -> None:
         for dev in _devices(hass, call):
             await dev.async_stream_stop()
@@ -304,6 +390,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         (SERVICE_STREAM_LIGHTS, stream_lights, STREAM_LIGHTS_SCHEMA),
         (SERVICE_STREAM_PATTERN, stream_pattern, STREAM_PATTERN_SCHEMA),
         (SERVICE_IDENTIFY_LIGHTS, identify_lights, DEVICE_ONLY_SCHEMA),
+        (SERVICE_STREAM_EFFECT, stream_effect, STREAM_EFFECT_SCHEMA),
         (SERVICE_STREAM_STOP, stream_stop, DEVICE_ONLY_SCHEMA),
     ):
         hass.services.async_register(DOMAIN, name, _wrap(handler), schema=schema)

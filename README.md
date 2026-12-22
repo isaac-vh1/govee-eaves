@@ -7,16 +7,18 @@ Built for the **H705F** (150 ft, sold at Costco as the "Elite"), and it also cov
 | What | Status |
 |---|---|
 | Color any segment or group of segments | Packet format matches Govee app captures on the H705E, byte for byte |
-| Light entity per segment (dashboards, groups, scenes, voice) | Works |
+| One light for the whole run, with the animations as effects | New |
+| Optional light per segment (dashboards, groups, scenes, voice) | Works |
 | Patterns: red/green alternating, blocks of color | Works |
 | One color per **bulb** (streaming mode) | Confirmed on a real H705E, all 72 bulbs |
+| Animated effects: chase, twinkle, color wipe, candy cane | Built on streaming mode |
 
 It runs **alongside** Home Assistant's built-in *Govee lights local* integration, which still handles on/off, whole-run color and state. This integration only sends packets and never listens on UDP port 4002, so the two don't fight over the port.
 
 ## Install
 
 **HACS (custom repository)**
-1. HACS → ⋮ → *Custom repositories* → add this repo's URL, type **Integration**.
+1. HACS → ⋮ → *Custom repositories* → add `https://github.com/isaac-vh1/govee-eaves`, type **Integration**.
 2. Download **Govee Eave Lights**, then restart Home Assistant.
 
 **Manual:** copy `custom_components/govee_eaves` into your Home Assistant `config/custom_components/` folder and restart.
@@ -47,7 +49,11 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 
 ## Use it
 
-Each segment shows up as `light.<name>_segment_<n>`. Group them, add them to scenes, or put them on a dashboard.
+You get one light, `light.<name>`: on/off, brightness, color, and the animations in its effect list.
+
+**Keeping its status right:** in the integration's *Configure*, set *Light to follow* to the same lights added through another integration. On/off, brightness and whole-run color then update when something else changes the lights: right away through **Matter**, or within about 30 seconds through *Govee lights local*. The followed light can be hidden so only one shows.
+
+**A light per segment:** switch on *Also create a light for each segment* in *Configure*. They show up as `light.<name>_segment_<n>`. The actions below work either way.
 
 **Alternating red and green:**
 ```yaml
@@ -85,11 +91,24 @@ data:
 ```
 Run `govee_eaves.stream_stop` to go back to normal. Setting any segment also ends streaming.
 
+**Animated effects:** `chase`, `twinkle`, `color_wipe` and `candy_cane` (a scrolling stripe).
+```yaml
+action: govee_eaves.stream_effect
+data:
+  device_id: <your device>
+  effect: candy_cane
+  colors: [red, white]   # optional: each effect has its own defaults
+  block: 3               # bulbs per stripe / chase group / wipe step
+  speed: 5               # steps per second; one step moves a bulb
+  reverse: false
+```
+For `twinkle`, the first color is the background and the others sparkle. An effect keeps running in Home Assistant until `stream_stop`, a segment change or another streaming action. Starting a new effect replaces the old one, and restarting Home Assistant stops it.
+
 Colors can be `[r, g, b]`, `#rrggbb`, or a name. `green`, `warm white`, `cool white` and `amber` are tuned for lights. Other names follow web colors.
 
 ## Things to know
 
-- **State is assumed.** Over LAN the controller can't report segment colors, so the entities show what Home Assistant last sent. Changes made from the Govee app won't show up.
+- **State is assumed.** Over LAN the controller can't report segment colors, so the segment lights show what Home Assistant last sent. Following another light catches whole-run changes, but not segment colors or scenes picked in the Govee app.
 - **Dropped packets.** Govee controllers miss some UDP packets, so every command goes out twice by default. If a segment sometimes doesn't change, raise *Send each command this many times* in the options.
 - Segment changes that arrive together, such as a light group turning on, are batched into one packet per color.
 - Effects and scenes from the Govee app are overwritten when you set segments.
