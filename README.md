@@ -49,6 +49,19 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 - Nothing changes: this model doesn't support streaming. Segments still work.
 - Red or blue covers several bulbs, or sits short of the end: adjust the count.
 
+## The Eave lights page
+
+**Eave lights** in the sidebar shows your house with every bulb as it is now.
+
+- **Lights:** on/off, brightness, colors, animations and Govee scenes. Pick an animation to preview it on your house before turning it on. Star your favorites. Govee scenes can't be previewed.
+- **My house** (administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. *Show pieces on my lights* colors each piece on the real lights, so you can match the bulb counts.
+
+**Dashboard card:** edit a dashboard, choose *Add card* and pick *Eave lights*. It shows your house, on/off, brightness and your favorites. With more than one set of lights, choose one with `entity`:
+```yaml
+type: custom:govee-eaves-card
+entity: light.eave_lights
+```
+
 ## Use it
 
 You get one light, `light.<name>`: on/off, brightness, color, and an effect list with the animations and Govee's own app scenes.

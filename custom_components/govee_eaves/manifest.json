@@ -8,11 +8,16 @@
     "@isaac-vh1"
   ],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": [
+    "frontend",
+    "http",
+    "panel_custom",
+    "websocket_api"
+  ],
   "documentation": "https://github.com/isaac-vh1/govee-eaves",
   "integration_type": "device",
   "iot_class": "assumed_state",
   "issue_tracker": "https://github.com/isaac-vh1/govee-eaves/issues",
   "requirements": [],
-  "version": "0.5.0"
+  "version": "0.5.1"
 }

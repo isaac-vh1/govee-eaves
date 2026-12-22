@@ -1,0 +1,60 @@
+"""The shape of the house: which pieces the light run is made of, in order from bulb 1."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import voluptuous as vol
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.storage import Store
+
+from .const import DOMAIN
+
+PIECES = ("straight", "peak", "slope_up", "slope_down", "up", "down", "corner", "gap")
+UNLIT = ("corner", "gap")
+
+PIECE_SCHEMA = vol.Schema(
+    {
+        vol.Required("type"): vol.In(PIECES),
+        vol.Optional("bulbs", default=0): vol.All(int, vol.Range(min=0, max=255)),
+        vol.Optional("angle", default=35): vol.All(vol.Coerce(float), vol.Range(min=5, max=75)),
+        vol.Optional("length", default=4): vol.All(vol.Coerce(float), vol.Range(min=1, max=60)),
+    }
+)
+HOUSE_SCHEMA = vol.Schema(
+    {
+        vol.Required("pieces"): vol.All([PIECE_SCHEMA], vol.Length(min=1, max=60)),
+        # Bulb 1 is at the right-hand end, seen from the street.
+        vol.Optional("from_right", default=False): cv.boolean,
+    }
+)
+
+
+class Houses:
+    """What the page saves for each set of lights: the house and the favorite effects."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._store: Store[dict[str, dict[str, Any]]] = Store(hass, 1, f"{DOMAIN}.houses")
+        self._data: dict[str, dict[str, Any]] = {}
+
+    async def async_load(self) -> None:
+        self._data = await self._store.async_load() or {}
+
+    def house(self, entry_id: str, lights: int) -> dict[str, Any]:
+        """The saved house, or one straight run until there is one."""
+        return self._data.get(entry_id, {}).get("house") or {
+            "pieces": [PIECE_SCHEMA({"type": "straight", "bulbs": lights})],
+            "from_right": False,
+        }
+
+    def favorites(self, entry_id: str) -> list[str]:
+        return self._data.get(entry_id, {}).get("favorites", [])
+
+    async def async_save(self, entry_id: str, key: str, value: Any) -> None:
+        self._data.setdefault(entry_id, {})[key] = value
+        await self._store.async_save(self._data)
+
+    async def async_remove(self, entry_id: str) -> None:
+        if self._data.pop(entry_id, None) is not None:
+            await self._store.async_save(self._data)

@@ -65,6 +65,9 @@ class GoveeEavesDevice:
         self._send_lock = asyncio.Lock()
         self._keepalive: asyncio.Task | None = None
         self._last_frame: bytes | None = None
+        # The colors in the latest streamed frame, for showing the lights on screen.
+        self.frame: list[protocol.RGB] | None = None
+        self.on_frame: Callable[[], None] | None = None
         self.effect: str | None = None  # name of the running effect, if any
         self._effect_task: asyncio.Task | None = None
 
@@ -101,6 +104,24 @@ class GoveeEavesDevice:
     def _notify(self) -> None:
         for update in list(self._listeners):
             update()
+
+    @callback
+    def _show_frame(self, colors: Sequence[Sequence[int]]) -> None:
+        self.frame = [protocol.clamp_rgb(c) for c in colors]
+        if self.on_frame:
+            self.on_frame()
+
+    def bulb_colors(self) -> list[protocol.RGB | None]:
+        """What each bulb shows, as far as it's known. None where it isn't."""
+        count = self.light_count
+        if not self.power:
+            return [(0, 0, 0)] * count
+        if self.streaming and self.frame:
+            return list(self.frame)
+        if self.scene:
+            return [None] * count
+        colors = list(self.segment_colors.values())
+        return [colors[i * len(colors) // count] for i in range(count)]
 
     # --- sending -------------------------------------------------------------------------
 
@@ -293,6 +314,7 @@ class GoveeEavesDevice:
         self._mark_power(True)
         self.scene = None
         self._last_frame = frame
+        self._show_frame(colors)
         await self._send([protocol.razer_message(frame)])
         for seg in self.segment_colors:
             self.segment_colors[seg] = None  # segments no longer describe what's showing
@@ -343,10 +365,12 @@ class GoveeEavesDevice:
                 await asyncio.sleep(max(0.0, due - loop.time()))
                 if loop.time() - due > interval:
                     due = loop.time()  # fell behind (slow sends): don't try to catch up
-                message = protocol.razer_message(protocol.razer_frame(next(frames)))
+                colors = next(frames)
+                message = protocol.razer_message(protocol.razer_frame(colors))
                 try:
                     # Once: the next frame follows soon anyway, and repeats would slow it.
                     await self._send([message], repeat=1)
+                    self._show_frame(colors)
                     failures = 0
                 except HomeAssistantError as err:
                     failures += 1
@@ -367,6 +391,7 @@ class GoveeEavesDevice:
         self._cancel_keepalive()
         await self._async_cancel_effect()
         self._last_frame = None
+        self.frame = None
         was_streaming, self.streaming = self.streaming, False
         # If the exit command never arrives the controller stays in streaming mode, so
         # send extra copies of it.

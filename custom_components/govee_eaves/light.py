@@ -26,7 +26,6 @@ from .device import GoveeEavesDevice
 from .protocol import RGB, scale
 
 OFF: RGB = (0, 0, 0)
-ANIMATION_INTERVAL = 0.2  # seconds per step when started from the effect list
 
 
 async def async_setup_entry(
@@ -119,7 +118,7 @@ class EavesLight(LightEntity, RestoreEntity):
             if key is None:
                 raise ServiceValidationError(f"These lights have no effect called {name!r}")
             frames = effects.make_effect(key, self._device.check_stream())
-            await self._device.async_start_effect(key, frames, ANIMATION_INTERVAL)
+            await self._device.async_start_effect(key, frames, effects.DEFAULT_INTERVAL)
         elif not self.is_on or not kwargs:
             await self._device.async_turn_on()
         if ATTR_BRIGHTNESS in kwargs:

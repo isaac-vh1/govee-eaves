@@ -16,6 +16,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import color as color_util
@@ -58,6 +59,7 @@ from .const import (
     SERVICE_STREAM_STOP,
 )
 from .device import GoveeEavesDevice
+from .panel import HOUSES, async_setup_panel, signal
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -123,6 +125,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
                 device.set_scenes(new)
 
     entry.async_create_background_task(hass, check(), "govee_eaves address and scene check")
+    # Tell open pages what the lights show, starting now in case this is a reload.
+    device.async_add_listener(
+        lambda: async_dispatcher_send(hass, signal(entry.entry_id), "state")
+    )
+    device.on_frame = lambda: async_dispatcher_send(hass, signal(entry.entry_id), "frame")
+    hass.loop.call_soon(async_dispatcher_send, hass, signal(entry.entry_id), "state")
     entry.async_on_unload(
         async_track_time_interval(
             hass, check, timedelta(seconds=ADDRESS_CHECK), cancel_on_shutdown=True
@@ -199,6 +207,8 @@ def set_hidden(hass: HomeAssistant, entity_id: str, hidden: bool) -> None:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    if HOUSES in hass.data:
+        await hass.data[HOUSES].async_remove(entry.entry_id)
     if followed := entry_option(entry, CONF_FOLLOW):
         set_hidden(hass, followed, False)
 
@@ -368,6 +378,8 @@ def _devices(hass: HomeAssistant, call: ServiceCall) -> list[GoveeEavesDevice]:
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    await async_setup_panel(hass)
+
     async def set_segments(call: ServiceCall) -> None:
         rgb = protocol.scale(call.data[ATTR_RGB], call.data[ATTR_BRIGHTNESS])
         for dev in _devices(hass, call):

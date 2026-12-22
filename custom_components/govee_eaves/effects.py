@@ -35,6 +35,8 @@ LABELS: dict[str, str] = {
     TWINKLE: "Twinkle",
 }
 
+DEFAULT_INTERVAL = 0.2  # seconds per step when no speed is given
+
 Frames = Iterator[list[RGB]]
 
 
@@ -107,6 +109,22 @@ EFFECTS: dict[str, Callable[..., Frames]] = {
     COLOR_WIPE: color_wipe,
     CANDY_CANE: candy_cane,
 }
+
+
+MAX_PREVIEW_STEPS = 600
+
+
+def preview_steps(name: str, count: int, colors: int, block: int) -> int:
+    """How many steps to show before the picture repeats, so a preview loops smoothly."""
+    if name == CHASE:
+        steps = block * 3 * colors
+    elif name == CANDY_CANE:
+        steps = block * colors
+    elif name == COLOR_WIPE:
+        steps = -(-count // block) * max(2, colors)
+    else:  # twinkle never repeats
+        steps = 200
+    return min(steps, MAX_PREVIEW_STEPS)
 
 
 def make_effect(
