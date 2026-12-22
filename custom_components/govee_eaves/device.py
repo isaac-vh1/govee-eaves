@@ -65,6 +65,8 @@ class GoveeEavesDevice:
         self._send_lock = asyncio.Lock()
         self._keepalive: asyncio.Task | None = None
         self._expiry: asyncio.TimerHandle | None = None
+        # The segment colors and scene from before streaming: the lights go back to them.
+        self._before_stream: tuple[dict[int, protocol.RGB | None], str | None] | None = None
         self._last_frame: bytes | None = None
         # The colors in the latest streamed frame, for showing the lights on screen.
         self.frame: list[protocol.RGB] | None = None
@@ -329,8 +331,10 @@ class GoveeEavesDevice:
         # and then ignores frames. Nothing tells us that it did.
         await self._send([protocol.turn_message(True)])
         await self._send([protocol.razer_message(protocol.RAZER_ON)], repeat=3)
-        self.streaming = True
         self._mark_power(True)
+        if not self.streaming:
+            self._before_stream = (dict(self.segment_colors), self.scene)
+        self.streaming = True
         self.scene = None
         self._last_frame = frame
         self._show_frame(colors)
@@ -351,7 +355,14 @@ class GoveeEavesDevice:
         self._expiry = None
         self.streaming = False
         self._last_frame = self.frame = None
+        self._restore_look()
         self._notify()
+
+    def _restore_look(self) -> None:
+        """Seen on a real H705E: after streaming it shows its earlier color again."""
+        if self._before_stream:
+            self.segment_colors, self.scene = self._before_stream
+            self._before_stream = None
 
     async def _keep_streaming(self) -> None:
         while self.streaming and self._last_frame:
@@ -430,4 +441,5 @@ class GoveeEavesDevice:
         # send extra copies of it.
         await self._send([protocol.razer_message(protocol.RAZER_OFF)], repeat=5)
         if was_streaming:
+            self._restore_look()
             self._notify()

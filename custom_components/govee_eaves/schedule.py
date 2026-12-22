@@ -1,9 +1,9 @@
-"""The calendar: rules in order of priority, and the changes made to single days.
+"""The calendar: rules in order of priority, and the changes made to certain days.
 
 A rule with hours switches the lights on (or off) between them. A rule without hours only
 changes the look while another rule has the lights on, such as a Christmas theme for all of
-December. Where rules overlap the first one in the list wins, and changes to a single day
-come before every rule.
+December. Where rules overlap the first one in the list wins, and changes to certain
+days come before every rule.
 """
 
 from __future__ import annotations
@@ -90,25 +90,37 @@ LOOK_SCHEMA = vol.All(
     ),
     _complete_look,
 )
-RULE_SCHEMA = vol.Schema(
-    {
-        vol.Required("id"): vol.All(str, vol.Length(min=1, max=64)),
-        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=60)),
-        vol.Optional("enabled", default=True): bool,
-        # A change to one day. Days and season don't apply then.
-        vol.Optional("date", default=None): vol.Any(None, _date),
-        vol.Optional("days", default=lambda: list(range(7))): vol.All(  # Monday is 0
-            [vol.All(int, vol.Range(min=0, max=6))], vol.Length(min=1, max=7)
-        ),
-        # Every year between these dates, both included. It may run over New Year.
-        vol.Optional("season", default=None): vol.Any(
-            None, {vol.Required("from"): _month_day, vol.Required("to"): _month_day}
-        ),
-        vol.Optional("hours", default=None): vol.Any(
-            None, {vol.Required("start"): MOMENT_SCHEMA, vol.Required("end"): MOMENT_SCHEMA}
-        ),
-        vol.Required("look"): LOOK_SCHEMA,
-    }
+
+
+def _dates_in_order(rule: dict[str, Any]) -> dict[str, Any]:
+    if rule["until"] and (not rule["date"] or rule["until"] < rule["date"]):
+        raise vol.Invalid("the last day is before the first")
+    return rule
+
+
+RULE_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Required("id"): vol.All(str, vol.Length(min=1, max=64)),
+            vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=60)),
+            vol.Optional("enabled", default=True): bool,
+            # A change to one day, or to every day up to "until". Days and season don't apply then.
+            vol.Optional("date", default=None): vol.Any(None, _date),
+            vol.Optional("until", default=None): vol.Any(None, _date),
+            vol.Optional("days", default=lambda: list(range(7))): vol.All(  # Monday is 0
+                [vol.All(int, vol.Range(min=0, max=6))], vol.Length(min=1, max=7)
+            ),
+            # Every year between these dates, both included. It may run over New Year.
+            vol.Optional("season", default=None): vol.Any(
+                None, {vol.Required("from"): _month_day, vol.Required("to"): _month_day}
+            ),
+            vol.Optional("hours", default=None): vol.Any(
+                None, {vol.Required("start"): MOMENT_SCHEMA, vol.Required("end"): MOMENT_SCHEMA}
+            ),
+            vol.Required("look"): LOOK_SCHEMA,
+        }
+    ),
+    _dates_in_order,
 )
 
 
@@ -142,9 +154,14 @@ class Slot:
 Moment = Callable[[dict[str, Any], date], datetime | None]
 
 
+def last_day(rule: dict[str, Any]) -> str:
+    """Of a change to certain days. Changes saved by 0.5.2 have no "until"."""
+    return rule.get("until") or rule["date"]
+
+
 def applies(rule: dict[str, Any], day: date) -> bool:
     if rule["date"]:
-        return rule["date"] == day.isoformat()
+        return rule["date"] <= day.isoformat() <= last_day(rule)
     if day.weekday() not in rule["days"]:
         return False
     if not (season := rule["season"]):
@@ -270,7 +287,7 @@ class Calendar:
     async def async_save(self, rules: list[dict[str, Any]]) -> None:
         """Save, dropping single-day changes that are over, and use them right away."""
         oldest = (dt_util.now().date() - 3 * DAY).isoformat()
-        kept = [r for r in rules if not r["date"] or r["date"] >= oldest]
+        kept = [r for r in rules if not r["date"] or last_day(r) >= oldest]
         await self._houses.async_save(self._entry_id, "rules", kept)
         await self.async_refresh()
 

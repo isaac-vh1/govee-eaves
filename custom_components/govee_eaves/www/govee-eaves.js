@@ -290,6 +290,91 @@ const isoDay = (date) => date.toISOString().slice(0, 10);
 const addDays = (iso, days) => isoDay(new Date(Date.parse(iso) + days * 86400000));
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
 
+/** First and last day of a change to certain days. */
+const lastDay = (rule) => rule.until ?? rule.date;
+const covers = (rule, day) => Boolean(rule.date) && rule.date <= day && day <= lastDay(rule);
+
+/** Take these days out of the changes that `test` accepts, keeping the rest of a longer one. */
+function clearDays(rules, from, to, test = () => true) {
+  return rules.flatMap((rule) => {
+    if (!rule.date || lastDay(rule) < from || rule.date > to || !test(rule)) return [rule];
+    const before = rule.date < from ? [{ ...rule, until: addDays(from, -1) }] : [];
+    const after = lastDay(rule) > to ? [{ ...rule, id: before.length ? newId() : rule.id, date: addDays(to, 1), until: lastDay(rule) }] : [];
+    return [...before, ...after];
+  });
+}
+
+/** Move one item of a list to another place. */
+function moved(list, from, to) {
+  const copy = [...list];
+  copy.splice(to, 0, copy.splice(from, 1)[0]);
+  return copy;
+}
+
+/** A grip that drags its list item to another place. The arrow keys do the same.
+ *  onmove(from, to) changes the data and draws the list again. */
+function dragHandle(label, onmove) {
+  let drag = null;
+  const place = () => {
+    const dy = drag.y - drag.startY + window.scrollY - drag.startScroll;
+    const { boxes, from, item, items } = drag;
+    const middle = boxes[from].top + boxes[from].height / 2 + dy;
+    drag.to = boxes.filter((b, i) => i !== from && b.top + b.height / 2 < middle).length;
+    item.style.transform = `translateY(${dy}px)`;
+    items.forEach((other, i) => {
+      if (i === from) return;
+      const shift = i > from && i <= drag.to ? -1 : i < from && i >= drag.to ? 1 : 0;
+      other.style.transform = shift ? `translateY(${shift * boxes[from].height}px)` : "";
+    });
+  };
+  const finish = (keep) => {
+    if (!drag) return;
+    const { from, to, items, item, timer } = drag;
+    clearInterval(timer);
+    drag = null;
+    item.classList.remove("dragging");
+    for (const other of items) other.style.transform = "";
+    if (keep && to !== from) onmove(from, to);
+  };
+  const handle = el("button", {
+    type: "button", class: "handle", title: "Drag to move",
+    "aria-label": `Move ${label}. Drag it, or press the up and down arrow keys.`,
+    onpointerdown: (ev) => {
+      if (ev.button) return;
+      const item = handle.closest("li");
+      const items = [...item.parentElement.children];
+      const from = items.indexOf(item);
+      handle.setPointerCapture(ev.pointerId);
+      item.classList.add("dragging");
+      drag = {
+        item, items, from, to: from, y: ev.clientY, startY: ev.clientY, startScroll: window.scrollY,
+        boxes: items.map((i) => i.getBoundingClientRect()),
+      };
+      // Near the edge of the screen the page scrolls along.
+      const top = (handle.getRootNode().querySelector?.(".stage")?.getBoundingClientRect().bottom ?? 0) + 40;
+      drag.timer = setInterval(() => {
+        const by = drag.y < top ? -10 : drag.y > window.innerHeight - 50 ? 10 : 0;
+        if (by) { window.scrollBy(0, by); place(); }
+      }, 16);
+    },
+    onpointermove: (ev) => { if (drag) { drag.y = ev.clientY; place(); } },
+    onpointerup: () => finish(true),
+    onpointercancel: () => finish(false),
+    onkeydown: async (ev) => {
+      const by = { ArrowUp: -1, ArrowDown: 1 }[ev.key];
+      if (!by) return;
+      ev.preventDefault();
+      const [root, list] = [handle.getRootNode(), handle.closest("ol")];
+      const from = [...list.children].indexOf(handle.closest("li"));
+      const to = from + by;
+      if (to < 0 || to >= list.children.length) return;
+      await onmove(from, to);
+      root.querySelectorAll(`ol.${list.classList[0]} .handle`)[to]?.focus();
+    },
+  }, "⠿");
+  return handle;
+}
+
 /** [r, g, b] -> [hue, saturation] for the wheel. */
 function toHs([r, g, b]) {
   const max = Math.max(r, g, b);
@@ -298,6 +383,16 @@ function toHs([r, g, b]) {
   const h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
   return [(h * 60 + 360) % 360, (d / max) * 100];
 }
+
+/** Buttons of which one is picked. */
+const choice = (label, options, value, onpick) => el("div", { class: "chips choice", role: "group", "aria-label": label },
+  ...options.map(([id, text]) => el("button", {
+    type: "button", "aria-pressed": String(id === value),
+    onclick: (ev) => {
+      for (const b of ev.target.parentElement.children) b.setAttribute("aria-pressed", String(b === ev.target));
+      onpick(id);
+    },
+  }, text)));
 
 /** A small sample of a look: its colors side by side, or a ring for off. */
 function sample(colors) {
@@ -741,6 +836,7 @@ class EavesPanel extends EavesBase {
         el("div", { class: "chips" }, ...Object.entries(TEMPLATES).map(([name, shape]) =>
           el("button", { onclick: () => this.useTemplate(shape) }, name)))),
       el("section", {}, el("h2", {}, "Pieces, in order from bulb 1"),
+        el("p", { class: "muted" }, "Drag a piece by its dots to move it."),
         el("label", { class: "row check" }, el("input", {
           type: "checkbox", checked: this.draft.from_right,
           onchange: (ev) => { this.draft.from_right = ev.target.checked; this.edited(); },
@@ -799,12 +895,12 @@ class EavesPanel extends EavesBase {
         },
         onchange: (ev) => { ev.target.value = piece[key]; },
       }));
-      const move = (to) => {
-        list.splice(to, 0, list.splice(i, 1)[0]);
-        this.edited();
-        this.listPieces();
-      };
       return el("li", {},
+        dragHandle(info.label, (from, to) => {
+          this.draft.pieces = moved(list, from, to);
+          this.edited();
+          this.listPieces();
+        }),
         el("span", { class: "dot", style: colors[i] ? `background:#${colors[i]}` : "" }),
         el("strong", { class: "grow" }, info.label),
         info.bulbs ? number("Bulbs", "bulbs", 0, 255) : null,
@@ -815,8 +911,6 @@ class EavesPanel extends EavesBase {
         info.angle ? number("Angle°", "angle", 5, 75) : null,
         info.length ? number("Size", "length", 1, 60) : null,
         el("span", { class: "tools" },
-          el("button", { "aria-label": `Move ${info.label} earlier`, disabled: i === 0, onclick: () => move(i - 1) }, "↑"),
-          el("button", { "aria-label": `Move ${info.label} later`, disabled: i === list.length - 1, onclick: () => move(i + 1) }, "↓"),
           el("button", {
             "aria-label": `Remove ${info.label}`, disabled: list.length === 1,
             onclick: () => { list.splice(i, 1); this.edited(); this.listPieces(); },
@@ -907,7 +1001,6 @@ class EavesPanel extends EavesBase {
       const plan = await this.ask("calendar", { entry_id: light.entry_id, start, days: 42 });
       if (this.light !== light || this.tab !== "calendar") return;
       this.plan = { ...plan, start };
-      this.day ??= plan.today;
       this.drawCalendar();
       // Keep up when the next rule begins or this one ends.
       const change = Date.parse(plan.now?.end ?? plan.next?.start) - Date.now();
@@ -954,6 +1047,10 @@ class EavesPanel extends EavesBase {
     return n ? `${n} min ${m.offset < 0 ? "before" : "after"} ${m.type}` : m.type;
   }
 
+  shortDay(iso) {
+    return new Date(iso).toLocaleDateString(this._hass.locale?.language, { month: "short", day: "numeric", timeZone: "UTC" });
+  }
+
   /** "Every day · Dec 1 – Jan 6 · sunset to 11:00 PM" */
   when(rule) {
     const parts = [];
@@ -989,12 +1086,11 @@ class EavesPanel extends EavesBase {
     const cells = Array.from({ length: 42 }, (_, i) => {
       const day = addDays(plan.start, i);
       const slots = byDay.get(day) ?? [];
-      const changed = plan.rules.some((r) => r.date === day && r.enabled);
+      const changed = plan.rules.some((r) => covers(r, day) && r.enabled);
       return el("button", {
         class: `day${day.slice(0, 7) === month ? "" : " other"}${day === plan.today ? " today" : ""}`,
-        "aria-pressed": String(day === this.day),
         "aria-label": `${this.longDay(day)}: ${slots.map((s) => s.name).join(", ") || "nothing scheduled"}`,
-        onclick: () => { this.day = day; this.drawCalendar(); },
+        onclick: () => this.openDay(day),
       },
       el("span", { class: "number" }, String(Number(day.slice(8))), changed ? el("span", { class: "changed", title: "Changed for this day" }, "✎") : null),
       ...slots.slice(0, 3).map((slot) => el("span", { class: "entry" }, sample(slot.colors), el("span", { class: "label" }, slot.name))),
@@ -1003,8 +1099,6 @@ class EavesPanel extends EavesBase {
     if (cells.slice(35).every((c) => c.classList.contains("other"))) cells.splice(35);
     const { now, next } = plan;
     const nextText = next ? `Next: ${next.name}, ${this.longDay(next.day).replace(/^To/, "to")} at ${this.clock(next.start)}.` : "";
-    const slots = byDay.get(this.day) ?? [];
-    const own = plan.rules.filter((r) => r.date === this.day);
     const rules = plan.rules.filter((r) => !r.date);
     this.calendarBox.replaceChildren(
       el("section", {},
@@ -1014,26 +1108,18 @@ class EavesPanel extends EavesBase {
       el("section", {},
         el("div", { class: "row monthbar" },
           el("h2", { class: "grow" }, `${MONTHS[Number(month.slice(5)) - 1]} ${month.slice(0, 4)}`),
-          el("button", { onclick: () => { this.month = plan.today.slice(0, 7); this.day = plan.today; this.loadCalendar(); } }, "Today"),
+          el("button", { onclick: () => { this.month = plan.today.slice(0, 7); this.loadCalendar(); } }, "Today"),
           el("button", { "aria-label": "Previous month", onclick: () => turnPage(-1) }, "‹"),
           el("button", { "aria-label": "Next month", onclick: () => turnPage(1) }, "›")),
         el("div", { class: "month" },
           ...Array.from({ length: 7 }, (_, i) => el("span", { class: "weekday" }, DAYS[(this.firstWeekday + i + 6) % 7].slice(0, 3))),
-          ...cells)),
-      el("section", {},
-        el("div", { class: "row" }, el("h2", { class: "grow" }, this.longDay(this.day)),
-          admin ? el("button", { class: "main", onclick: () => this.editRule(null, this.day) }, "Change this day") : null),
-        slots.length ? null : el("p", { class: "muted last" }, "Nothing is scheduled."),
-        el("ul", { class: "list" }, ...slots.map((slot) => el("li", {}, sample(slot.colors),
-          el("div", { class: "grow" }, el("strong", {}, slot.name),
-            el("div", { class: "muted" }, `${this.clock(slot.start)} – ${this.clock(slot.end)} · ${this.lookName(slot.look)}`))))),
-        own.length && admin ? el("h3", {}, "Changes for this day only") : null,
-        own.length && admin ? el("ul", { class: "list" }, ...own.map((rule) => this.ruleRow(rule, own))) : null),
+          ...cells),
+        el("p", { class: "muted hint" }, admin ? "Tap a day to see it or change it. ✎ marks a changed day." : "Tap a day to see its hours.")),
       el("section", {},
         el("div", { class: "row" }, el("h2", { class: "grow" }, "Rules"),
           admin ? el("button", { class: "main", onclick: () => this.editRule() }, "Add a rule") : null),
-        el("p", { class: "muted" }, "Where rules overlap, the higher one wins. Changes to a single day always come first."),
-        rules.length ? el("ol", { class: "list" }, ...rules.map((rule) => this.ruleRow(rule, rules))) : null,
+        el("p", { class: "muted" }, "What happens on normal days. Where rules overlap, the higher one wins: drag a rule by its dots to move it."),
+        rules.length ? el("ol", { class: "rules list" }, ...rules.map((rule) => this.ruleRow(rule))) : null,
         rules.length || !admin ? null : el("div", { class: "chips" },
           el("button", { onclick: () => this.editRule({ name: "Every night", hours: this.evening() }) }, "Every night, sunset to 11 PM"),
           el("button", { onclick: () => this.editRule({ name: "Christmas", season: { from: "12-01", to: "01-01" }, look: { type: "effect", effect: "Christmas" } }) }, "A Christmas theme for December"))),
@@ -1044,16 +1130,16 @@ class EavesPanel extends EavesBase {
     return { start: { type: "sunset", time: "18:00", offset: 0 }, end: { type: "time", time: "23:00", offset: 0 } };
   }
 
-  ruleRow(rule, group) {
+  ruleRow(rule) {
     const admin = this._hass.user?.is_admin;
-    const i = group.indexOf(rule);
-    const swap = (to) => {
-      const list = [...this.plan.rules];
-      const [a, b] = [list.indexOf(rule), list.indexOf(group[to])];
-      [list[a], list[b]] = [list[b], list[a]];
-      this.saveRules(list);
+    const move = (from, to) => {
+      const { rules } = this.plan;
+      const list = [...rules.filter((r) => r.date), ...moved(rules.filter((r) => !r.date), from, to)];
+      this.plan.rules = list; // shown right away
+      this.drawCalendar();
+      return this.saveRules(list);
     };
-    return el("li", { class: rule.enabled ? "" : "disabled" }, sample(rule.colors),
+    return el("li", { class: rule.enabled ? "" : "disabled" }, admin ? dragHandle(rule.name, move) : null, sample(rule.colors),
       el("div", { class: "grow" }, el("strong", {}, rule.name),
         el("div", { class: "muted" }, `${this.when(rule)} · ${this.lookName(rule.look)}`)),
       admin ? el("span", { class: "tools" },
@@ -1061,9 +1147,7 @@ class EavesPanel extends EavesBase {
           type: "checkbox", checked: rule.enabled, "aria-label": `Use ${rule.name}`,
           onchange: (ev) => this.saveRules(this.plan.rules.map((r) => (r === rule ? { ...r, enabled: ev.target.checked } : r))),
         })),
-        el("button", { "aria-label": `Move ${rule.name} up`, disabled: i === 0, onclick: () => swap(i - 1) }, "↑"),
-        el("button", { "aria-label": `Move ${rule.name} down`, disabled: i === group.length - 1, onclick: () => swap(i + 1) }, "↓"),
-        el("button", { "aria-label": `Edit ${rule.name}`, onclick: () => this.editRule(rule, rule.date) }, "Edit")) : null);
+        el("button", { "aria-label": `Edit ${rule.name}`, onclick: () => this.editRule(rule) }, "Edit")) : null);
   }
 
   async saveRules(rules) {
@@ -1074,30 +1158,18 @@ class EavesPanel extends EavesBase {
       await this.loadCalendar();
       return true;
     } catch (err) {
+      this.saveProblem = err.message;
       this.say(err.message);
-      this.drawCalendar(); // back to what is saved
+      this.loadCalendar(); // back to what is saved
       return false;
     }
   }
 
-  /** Add or change a rule. With a date it's a change to that day only. */
-  editRule(given = null, date = null) {
-    const isNew = !given?.id;
-    const nothingThatDay = date && !this.plan.slots.some((s) => s.day === date);
-    const rule = structuredClone({
-      id: newId(), name: "", enabled: true, date, days: [0, 1, 2, 3, 4, 5, 6], season: null,
-      hours: !given && (!date || nothingThatDay) ? this.evening() : null,
-      ...given,
-      look: { type: "color", rgb: [255, 170, 80], effect: "", brightness: 100, ...given?.look },
-    });
-    const look = rule.look;
+  /** Everything to pick a look with, on a picture of the house. Changes `look` itself. */
+  lookFields(look) {
     const { favorites, animations, categories } = this.light;
     const known = [...animations, ...this.light.scenes];
     if (look.type === "effect" && !known.includes(look.effect)) look.effect = known[0] ?? "";
-    let hours = rule.hours ?? this.evening();
-    let season = rule.season ?? { from: "12-01", to: "12-31" };
-    const problem = el("p", { class: "problem", role: "alert", hidden: true });
-
     const view = new HouseView("How it looks on your house");
     view.setHouse(this.light.house);
     const player = new Player(view, (type, data) => this.ask(type, { entry_id: this.light.entry_id, ...data }));
@@ -1112,18 +1184,6 @@ class EavesPanel extends EavesBase {
       all(look.type === "off" ? "000000" : look.rgb.map((c) => c.toString(16).padStart(2, "0")).join(""));
     };
 
-    const choice = (label, options, value, onpick) => el("div", { class: "chips choice", role: "group", "aria-label": label },
-      ...options.map(([id, text]) => el("button", {
-        type: "button", "aria-pressed": String(id === value),
-        onclick: (ev) => {
-          for (const b of ev.target.parentElement.children) b.setAttribute("aria-pressed", String(b === ev.target));
-          onpick(id);
-        },
-      }, text)));
-    const name = el("input", {
-      type: "text", maxLength: 60, value: rule.name, "aria-label": "Name",
-      placeholder: date ? "For example: Christmas Eve" : "For example: Every night",
-    });
     const wheel = new ColorWheel(async (color) => { look.rgb = color; draw(); });
     wheel.set(...toHs(look.rgb));
     const colorBox = el("div", { class: "colors small" }, wheel.root,
@@ -1140,14 +1200,25 @@ class EavesPanel extends EavesBase {
       type: "range", min: 1, max: 100, value: look.brightness, "aria-label": "Brightness",
       oninput: (ev) => { look.brightness = Number(ev.target.value); levelText.textContent = `${look.brightness}%`; draw(); },
     })), levelText);
-    const showLook = () => {
+    const show = () => {
       if (look.type === "effect" && !look.effect) look.effect = effect.value;
       colorBox.hidden = look.type !== "color";
       effect.hidden = look.type !== "effect";
       level.hidden = look.type === "off";
       draw();
     };
+    return {
+      show, picture: el("div", { class: "sky" }, view.root),
+      fields: el("div", { class: "part" }, colorBox, effect, level), stop: () => player.stop(),
+    };
+  }
 
+  lookTitle(look) {
+    return look.type === "effect" ? look.effect : look.type === "off" ? "Off" : "One color";
+  }
+
+  /** From and until, each at a time or around sunset or sunrise. Changes `hours` itself. */
+  hourFields(hours) {
     const momentField = (label, key) => {
       const m = hours[key];
       const time = el("input", { type: "time", value: m.time, required: true, "aria-label": `${label} time`, onchange: (ev) => { if (ev.target.value) m.time = ev.target.value.slice(0, 5); } });
@@ -1162,7 +1233,132 @@ class EavesPanel extends EavesBase {
       sync();
       return el("div", { class: "row moment" }, el("span", { class: "word" }, label), type, time, offset);
     };
-    const hourBox = el("div", {}, momentField("From", "start"), momentField("Until", "end"));
+    return el("div", { class: "part" }, momentField("From", "start"), momentField("Until", "end"));
+  }
+
+  openDialog(label, onclose, ...children) {
+    const dialog = el("dialog", { "aria-label": label, onclose: () => { onclose(); dialog.remove(); } }, ...children);
+    this.shadowRoot.append(dialog);
+    dialog.showModal();
+    return dialog;
+  }
+
+  /** One day: what is planned, and changing it for that day or several in a row. */
+  openDay(day, id = undefined) {
+    const { plan } = this;
+    const slots = plan.slots.filter((s) => s.day === day);
+    const changes = plan.rules.filter((r) => covers(r, day));
+    // The change to edit: the given one, else the first. Null adds another.
+    const change = id === null ? undefined : changes.find((r) => r.id === id) ?? changes[0];
+    const canChange = this._hass.user?.is_admin && day >= plan.today;
+    let dialog;
+    const goTo = (open) => { dialog.close(); open(); };
+    const list = el("ul", { class: "list" }, ...slots.map((slot) => {
+      const rule = plan.rules.find((r) => r.id === slot.id);
+      return el("li", {}, sample(slot.colors),
+        el("div", { class: "grow" }, el("strong", {}, slot.name),
+          el("div", { class: "muted" }, `${this.clock(slot.start)} – ${this.clock(slot.end)} · ${rule?.date ? "changed for this day" : this.lookName(slot.look)}`)),
+        !this._hass.user?.is_admin || !rule ? null
+          : !rule.date ? el("button", { onclick: () => goTo(() => this.editRule(rule)) }, "Edit rule")
+            : canChange && rule !== change ? el("button", { onclick: () => goTo(() => this.openDay(day, rule.id)) }, "Edit") : null);
+    }));
+    const head = [el("div", { class: "row" }, el("h2", { class: "grow" }, this.longDay(day)),
+      el("button", { type: "button", "aria-label": "Close", onclick: () => dialog.close() }, "✕")),
+    slots.length ? list : el("p", { class: "muted" }, "Nothing is scheduled.")];
+    if (!canChange) {
+      dialog = this.openDialog(this.longDay(day), () => {}, ...head);
+      return;
+    }
+
+    const look = structuredClone({ type: null, rgb: [255, 170, 80], effect: "", brightness: 100, ...change?.look });
+    const hours = structuredClone(change?.hours ?? this.evening());
+    let ownHours = change ? Boolean(change.hours) : !slots.length;
+    let [from, to] = [day, day];
+    const picker = this.lookFields(look);
+    const hourBox = this.hourFields(hours);
+    hourBox.hidden = !ownHours;
+    const problem = el("p", { class: "problem", role: "alert", hidden: true });
+    const fail = (text) => { problem.textContent = text; problem.hidden = false; };
+    const save = el("button", { class: "main" }, "Save");
+    const normal = el("button", { type: "button", onclick: () => store(clearDays(plan.rules, from, to)) }, "Back to normal");
+    const store = async (rules) => {
+      save.disabled = normal.disabled = true;
+      if (await this.saveRules(rules)) return dialog.close();
+      save.disabled = normal.disabled = false;
+      return fail(this.saveProblem);
+    };
+    const first = el("input", { type: "date", value: from, min: plan.today, required: true, "aria-label": "First day" });
+    const last = el("input", { type: "date", value: to, min: from, required: true, "aria-label": "Last day" });
+    const sync = () => {
+      last.min = from;
+      const days = Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1;
+      save.textContent = days > 1 ? `Save for ${days} days` : "Save";
+      save.disabled = !look.type;
+      normal.hidden = !plan.rules.some((r) => r.date && r.date <= to && lastDay(r) >= from);
+      rest.hidden = !look.type;
+    };
+    first.onchange = () => { if (first.value) { from = first.value; if (to < from) to = last.value = from; sync(); } };
+    last.onchange = () => { if (last.value) { to = last.value < from ? from : last.value; last.value = to; sync(); } };
+    const whole = change && change.date !== lastDay(change) ? el("button", {
+      type: "button",
+      onclick: () => {
+        from = first.value = change.date < plan.today ? plan.today : change.date;
+        to = last.value = lastDay(change);
+        sync();
+      },
+    }, `All of ${this.shortDay(change.date)} – ${this.shortDay(lastDay(change))}`) : null;
+    const rest = el("div", {},
+      el("div", { class: "part" }, picker.picture), picker.fields,
+      el("h3", {}, "Hours"),
+      choice("Hours", [["any", "Its usual hours"], ["own", "Set hours"]], ownHours ? "own" : "any", (id_) => { ownHours = id_ === "own"; hourBox.hidden = !ownHours; }),
+      hourBox);
+    const form = el("form", {
+      onsubmit: (ev) => {
+        ev.preventDefault();
+        if (look.type === "effect" && !look.effect) return fail("There are no effects to pick yet.");
+        if (look.type !== "off" && !ownHours && from === to && !slots.length) return fail("Nothing is scheduled this day, so set the hours.");
+        const made = {
+          id: newId(), name: this.lookTitle(look), enabled: true, date: from, until: to,
+          days: [0, 1, 2, 3, 4, 5, 6], season: null, hours: ownHours ? hours : null, look,
+        };
+        // One with its own hours can go on top of another change; otherwise it replaces them.
+        const others = clearDays(plan.rules, from, to, (r) => r.id === change?.id || !ownHours);
+        return store([made, ...others]);
+      },
+    },
+    el("h3", {}, change ? "Changed to" : "Change to"),
+    choice("What to show", [["off", "Off"], ["color", "One color"], ["effect", "Animation or scene"]], look.type, (type) => { look.type = type; picker.show(); sync(); }),
+    rest,
+    el("h3", {}, "Days"),
+    el("div", { class: "row" }, first, "to", last, whole),
+    problem,
+    el("div", { class: "row actions" }, normal,
+      change ? el("button", { type: "button", onclick: () => goTo(() => this.openDay(day, null)) }, "Add another") : null,
+      el("span", { class: "grow" }), save));
+    dialog = this.openDialog(this.longDay(day), picker.stop, ...head, form);
+    if (look.type) picker.show();
+    sync();
+  }
+
+  /** Add or change a rule for normal days. */
+  editRule(given = null) {
+    const isNew = !given?.id;
+    const rule = structuredClone({
+      id: newId(), name: "", enabled: true, date: null, days: [0, 1, 2, 3, 4, 5, 6], season: null,
+      hours: given ? null : this.evening(),
+      ...given,
+      look: { type: "color", rgb: [255, 170, 80], effect: "", brightness: 100, ...given?.look },
+    });
+    const look = rule.look;
+    const hours = rule.hours ?? this.evening();
+    const season = rule.season ?? { from: "12-01", to: "12-31" };
+    const problem = el("p", { class: "problem", role: "alert", hidden: true });
+    const fail = (text) => { problem.textContent = text; problem.hidden = false; };
+    const name = el("input", {
+      type: "text", maxLength: 60, value: rule.name, "aria-label": "Name", placeholder: "For example: Every night",
+    });
+    const picker = this.lookFields(look);
+    const hourBox = this.hourFields(hours);
     let ownHours = Boolean(rule.hours);
     hourBox.hidden = !ownHours;
 
@@ -1190,49 +1386,45 @@ class EavesPanel extends EavesBase {
 
     const close = () => dialog.close();
     const save = el("button", { class: "main" }, "Save");
+    const store = async (rules) => {
+      save.disabled = true;
+      if (await this.saveRules(rules)) return close();
+      save.disabled = false;
+      return fail(this.saveProblem);
+    };
     const form = el("form", {
-      onsubmit: async (ev) => {
+      onsubmit: (ev) => {
         ev.preventDefault();
-        const fail = (text) => { problem.textContent = text; problem.hidden = false; };
         if (!rule.days.length) return fail("Pick at least one day of the week.");
         if (look.type === "effect" && !look.effect) return fail("There are no effects to pick yet.");
         const { colors, ...clean } = rule;
         Object.assign(clean, {
-          name: name.value.trim() || (look.type === "effect" ? look.effect : look.type === "off" ? "Off" : "One color"),
-          hours: ownHours ? hours : null, season: !date && seasonal ? season : null,
+          name: name.value.trim() || this.lookTitle(look),
+          hours: ownHours ? hours : null, season: seasonal ? season : null,
         });
-        // New ones go first, so they show up where they were just set.
-        const list = isNew ? [clean, ...this.plan.rules] : this.plan.rules.map((r) => (r.id === clean.id ? clean : r));
-        save.disabled = true;
-        if (await this.saveRules(list)) close();
-        save.disabled = false;
+        // New ones go first, so they show up right away.
+        return store(isNew ? [clean, ...this.plan.rules] : this.plan.rules.map((r) => (r.id === clean.id ? clean : r)));
       },
     },
-    el("h2", {}, date ? `Change ${this.longDay(date).replace(/^T/, "t")}` : isNew ? "New rule" : "Edit rule"),
-    el("div", { class: "sky" }, view.root),
+    el("h2", {}, isNew ? "New rule" : "Edit rule"),
+    picker.picture,
     el("h3", {}, "What to show"),
-    choice("What to show", [["color", "One color"], ["effect", "Animation or scene"], ["off", "Off"]], look.type, (id) => { look.type = id; showLook(); }),
-    el("div", { class: "part" }, colorBox, effect, level),
-    date ? null : el("h3", {}, "Days"),
-    date ? null : dayBox,
-    date ? null : el("div", { class: "part" },
+    choice("What to show", [["color", "One color"], ["effect", "Animation or scene"], ["off", "Off"]], look.type, (id) => { look.type = id; picker.show(); }),
+    picker.fields,
+    el("h3", {}, "Days"), dayBox,
+    el("div", { class: "part" },
       choice("Time of year", [["all", "All year"], ["season", "Part of the year"]], seasonal ? "season" : "all", (id) => { seasonal = id === "season"; seasonBox.hidden = !seasonal; }),
       seasonBox),
     el("h3", {}, "Hours"),
-    choice("Hours", [["own", "Set hours"], ["any", date ? "Its usual hours" : "Whenever the lights are scheduled on"]], ownHours ? "own" : "any", (id) => { ownHours = id === "own"; hourBox.hidden = !ownHours; }),
-    el("div", { class: "part" }, hourBox),
+    choice("Hours", [["own", "Set hours"], ["any", "Whenever the lights are scheduled on"]], ownHours ? "own" : "any", (id) => { ownHours = id === "own"; hourBox.hidden = !ownHours; }),
+    hourBox,
     el("h3", {}, "Name"), name, problem,
     el("div", { class: "row actions" },
-      isNew ? null : el("button", {
-        type: "button",
-        onclick: async () => { if (await this.saveRules(this.plan.rules.filter((r) => r.id !== rule.id))) close(); },
-      }, "Delete"),
+      isNew ? null : el("button", { type: "button", onclick: () => store(this.plan.rules.filter((r) => r.id !== rule.id)) }, "Delete"),
       el("span", { class: "grow" }),
       el("button", { type: "button", onclick: close }, "Cancel"), save));
-    const dialog = el("dialog", { "aria-label": date ? "Change a day" : "Rule", onclose: () => { player.stop(); dialog.remove(); } }, form);
-    this.shadowRoot.append(dialog);
-    showLook();
-    dialog.showModal();
+    const dialog = this.openDialog("Rule", picker.stop, form);
+    picker.show();
   }
 }
 
@@ -1269,6 +1461,9 @@ const PANEL_STYLES = `
   .dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--divider-color); }
   .field { display: flex; align-items: center; gap: 6px; }
   .tools { display: flex; gap: 4px; } .tools button { padding: 6px 12px; }
+  .handle { border: 0; padding: 6px 8px; margin-left: -8px; font-size: 20px; line-height: 1; color: var(--secondary-text-color); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .dragging { position: relative; z-index: 1; background: var(--ha-card-background, var(--card-background-color)); box-shadow: 0 2px 12px rgba(0,0,0,.45); }
+  .dragging .handle { cursor: grabbing; }
   .gear { font-size: 22px; line-height: 1; padding: 4px 12px; }
   .under { margin: 4px 8px 4px; } .last { margin-bottom: 0; }
   h2.grow { margin: 0; } .grow { flex: 1; min-width: 0; }
@@ -1278,7 +1473,7 @@ const PANEL_STYLES = `
   .weekday { text-align: center; font-size: 13px; color: var(--secondary-text-color); }
   .day { border-radius: 8px; min-height: 84px; padding: 6px; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 3px; text-align: left; }
   .day.other { opacity: .45; } .day.today .number { color: var(--primary-color); font-weight: 700; }
-  .day[aria-pressed=true] { border-color: var(--primary-color); box-shadow: inset 0 0 0 1px var(--primary-color); }
+  .hint { margin: 12px 0 0; }
   .number { display: flex; justify-content: space-between; font-size: 13px; }
   .entry { display: flex; align-items: center; gap: 5px; min-width: 0; }
   .label { font-size: 12px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1294,9 +1489,10 @@ const PANEL_STYLES = `
   .part { margin-top: 12px; } .part select { max-width: 100%; }
   .small .wheel { width: 130px; height: 130px; } .colors.small { margin: 0 0 12px; }
   .moment { margin-top: 8px; } .word { width: 44px; }
-  input[type=text], input[type=time] { background: var(--primary-background-color); border: 1px solid var(--divider-color); border-radius: 8px; min-height: 36px; padding: 4px 10px; }
+  input[type=text], input[type=time], input[type=date] { background: var(--primary-background-color); border: 1px solid var(--divider-color); border-radius: 8px; min-height: 36px; padding: 4px 10px; }
   input[type=text] { width: 100%; }
-  .problem { color: var(--error-color, #db4437); margin: 12px 0 0; } .actions { margin-top: 16px; }
+  .problem { color: var(--error-color, #db4437); margin: 12px 0 0; } .actions { position: sticky; bottom: -16px; margin: 16px -16px -16px; padding: 12px 16px; background: inherit; border-top: 1px solid var(--divider-color); z-index: 1; }
+  dialog form { background: inherit; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 12px 18px; border-radius: 8px; background: #323232; color: #fff; z-index: 2; }
   @media (max-width: 600px) { main { padding: 8px; gap: 8px; } section { padding: 12px; } .stage .house { max-height: 30vh; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
 `;

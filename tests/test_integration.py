@@ -340,6 +340,7 @@ async def test_every_start_enters_streaming_mode(hass: HomeAssistant, controller
     monkeypatch.setattr(device, "STREAM_EXPIRES", 0.3)
     entry = await setup(hass, lights=4)
     lights = entry.runtime_data
+    await lights.async_set_solid(GREEN)
     for hold in (True, True, False):
         controller.clear()
         await lights.async_stream([RED, GREEN, RED, GREEN], hold=hold)
@@ -350,4 +351,7 @@ async def test_every_start_enters_streaming_mode(hass: HomeAssistant, controller
     assert lights.bulb_colors()[0] == RED
     await asyncio.sleep(0.4)
     assert not lights.streaming, "without hold the lights go back by themselves"
-    assert lights.bulb_colors() == [None] * 4, "to something that isn't known here"
+    assert lights.bulb_colors() == [GREEN] * 4, "to what they showed before"
+    await lights.async_stream([RED] * 4, hold=True)
+    await lights.async_stream_stop()
+    assert lights.bulb_colors() == [GREEN] * 4

@@ -8,7 +8,7 @@ Built for the **H705F** (150 ft, sold at Costco as the "Elite"), and it also cov
 |---|---|
 | Color any segment or group of segments | Packet format matches Govee app captures on the H705E, byte for byte |
 | One light for the whole run, with animations and scenes as effects | New |
-| Govee app scenes, such as Christmas and Sunrise | New, not yet confirmed on real lights |
+| Govee app scenes, such as Christmas and Sunrise | Christmas confirmed on a real H705E |
 | Optional light per segment (dashboards, groups, scenes, voice) | Works |
 | Patterns: red/green alternating, blocks of color | Works |
 | One color per **bulb** (streaming mode) | Confirmed on a real H705E, all 72 bulbs |
@@ -55,7 +55,7 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 
 - **Lights:** on/off, brightness, a color wheel, animations and Govee scenes. Pick an animation or scene to see it on your house before turning it on. Star your favorites. Govee scenes are grouped by the app's categories. Their colors on screen come from Govee's data, but the movement is an estimate.
 - **Calendar:** see and change what the lights do on every day (next section).
-- **Settings** (the gear, administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. *Show on my lights* colors each piece on the real lights, so you can match the bulb counts.
+- **Settings** (the gear, administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. Drag pieces by their dots to reorder them. *Show on my lights* colors each piece on the real lights, so you can match the bulb counts.
 
 ### The calendar
 
@@ -64,7 +64,7 @@ Add **rules**, such as *every day from sunset to 11 PM, warm white*. A rule has:
 - **Days:** days of the week, all year or between two dates.
 - **Hours:** between two times, sunset or sunrise. Or *whenever the lights are scheduled on*: the rule then only changes the look, like a Christmas theme for all of December.
 
-Where rules overlap, the higher one in the list wins. Pick a day and *Change this day* to do something else on just that day. That comes before every rule. The month shows the result.
+Where rules overlap, the higher one in the list wins. Drag a rule by its dots to move it. Tap a day in the month to change just that day, or several days in a row. That comes before every rule, and *Back to normal* undoes it. The month shows the result.
 
 The lights change only when the calendar does. A color or scene picked by hand, or set by an automation, stays until the calendar's next change. At the end of a rule's hours the lights go off. Administrators can change the calendar; everyone can see it.
 
@@ -120,7 +120,7 @@ data:
 ```
 Home Assistant keeps resending the picture. With `hold: false` it doesn't, and the lights go back to what they showed before after about a minute.
 
-Run `govee_eaves.stream_stop` to go back to normal. Setting any segment also ends streaming.
+Run `govee_eaves.stream_stop` to go back to the color from before. Setting any segment also ends streaming.
 
 **Animated effects:** `chase`, `twinkle`, `color_wipe` and `candy_cane` (a scrolling stripe).
 ```yaml

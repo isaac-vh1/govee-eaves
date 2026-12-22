@@ -87,6 +87,14 @@ def test_one_day_changes_come_first() -> None:
     ]
 
 
+def test_a_change_can_cover_several_days() -> None:
+    away = rule("Away", "off", date="2026-12-11", until="2026-12-12")
+    slots = shown([NIGHTLY, away], DAY, DAY + timedelta(days=3))
+    assert [s[0] for s in slots] == ["Every night", "Away", "Away", "Every night"]
+    before = {k: v for k, v in away.items() if k != "until"}  # as saved by 0.5.2
+    assert [s[0] for s in shown([NIGHTLY, before], DAY, DAY + timedelta(days=3))].count("Away") == 1
+
+
 def test_after_midnight_belongs_to_the_evening_before() -> None:
     late = rule("Late", (1, 2, 3), (SUNSET, at("01:00")), days=[3])
     theme = rule("Theme", "Candy", date="2026-12-10")
@@ -108,6 +116,8 @@ def test_off_rule_and_disabled_rule() -> None:
         {"look": {"type": "effect"}},
         {"season": {"from": "13-01", "to": "01-01"}},
         {"date": "soon"},
+        {"date": "2026-12-11", "until": "2026-12-10"},
+        {"until": "2026-12-10"},
         {"days": []},
         {"hours": {"start": {"type": "time", "time": "25:00"}, "end": SUNSET}},
     ],
@@ -210,7 +220,7 @@ async def test_page_requests(
     entry, _ = evening
     client = await hass_ws_client(hass)
     rules = [rule("Night", (255, 0, 0), (at("18:00"), at("23:00")))]
-    old = rule("Old", date="2026-11-01")
+    old = rule("Old", date="2026-11-01", until="2026-11-05")
     query = {"entry_id": entry.entry_id, "start": "2026-12-01", "days": 31}
     assert (await ask(client, "save_rules", entry_id=entry.entry_id, rules=[*rules, old]))["success"]
     result = (await ask(client, "calendar", **query))["result"]
