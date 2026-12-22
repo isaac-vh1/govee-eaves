@@ -57,10 +57,18 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 - **Calendar:** see and change what the lights do on every day (next section).
 - **Settings** (the gear, administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. Drag pieces by their dots to reorder them. *Show on my lights* colors each piece on the real lights, so you can match the bulb counts.
 
+### Parts, groups and single bulbs
+
+Under *What to change*, pick a piece of your house, a group, or *Pick bulbs*. You can also tap a part in the picture. Colors and animations then change only those bulbs, and the rest stays as it is.
+
+Every piece of the house can be picked right away, and you can name it in Settings. For anything else, make a **group** there: any bulbs, several pieces together, or other groups. *Save as a group* does the same for the bulbs you picked.
+
+Home Assistant keeps sending these mixes, and shows them again after it restarts or after the lights were off. Only colors that fit whole segments stay on without Home Assistant. Govee scenes always cover the whole house.
+
 ### The calendar
 
 Add **rules**, such as *every day from sunset to 11 PM, warm white*. A rule has:
-- **What to show:** one color, an animation or scene, or off, with its own brightness.
+- **What to show:** one color, an animation or scene, or off, with its own brightness. Parts of the house can show something else.
 - **Days:** days of the week, all year or between two dates.
 - **Hours:** between two times, sunset or sunrise. Or *whenever the lights are scheduled on*: the rule then only changes the look, like a Christmas theme for all of December.
 
@@ -90,6 +98,15 @@ action: govee_eaves.set_pattern
 data:
   device_id: <your device>
   colors: [red, green]
+```
+
+**A color or animation on a group, a piece of the house, or bulbs by number:**
+```yaml
+action: govee_eaves.set_lights
+data:
+  device_id: <your device>
+  group: Peak # or lights: "1-8, 12"
+  rgb_color: [255, 0, 0] # or effect: chase
 ```
 
 **Two segments of each color, only on the garage section:**
@@ -133,7 +150,7 @@ data:
   speed: 5               # steps per second; one step moves a bulb
   reverse: false
 ```
-For `twinkle`, the first color is the background and the others sparkle. An effect keeps running in Home Assistant until `stream_stop`, a segment change or another streaming action. Starting a new effect replaces the old one, and restarting Home Assistant stops it.
+For `twinkle`, the first color is the background and the others sparkle. An effect keeps running in Home Assistant until `stream_stop`, a segment change or another streaming action. Starting a new effect replaces the old one, and restarting Home Assistant stops it (animations picked on the page or in the light's effect list start again).
 
 Colors can be `[r, g, b]`, `#rrggbb`, or a name. `green`, `warm white`, `cool white` and `amber` are tuned for lights. Other names follow web colors.
 

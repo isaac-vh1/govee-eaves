@@ -2,7 +2,7 @@
 
 const PIECES = {
   straight: { label: "Straight run", bulbs: true },
-  peak: { label: "Peak (upside-down V)", bulbs: true, angle: true },
+  peak: { label: "Peak (upside-down V)", short: "Peak", bulbs: true, angle: true },
   slope_up: { label: "Slope up", bulbs: true, angle: true },
   slope_down: { label: "Slope down", bulbs: true, angle: true },
   up: { label: "Straight up", bulbs: true },
@@ -219,6 +219,7 @@ class HouseView {
     this.root.append(svg("line", { x1: box[0], x2: box[0] + box[2], y1: ground, y2: ground, class: "ground" }));
     const glow = svg("g", { class: "glow" });
     const core = svg("g");
+    this.points = bulbs;
     this.dots = bulbs.map(([cx, cy]) => {
       const pair = [svg("circle", { cx, cy: cy + 0.5, r: 0.85 }), svg("circle", { cx, cy: cy + 0.4, r: 0.38 })];
       glow.append(pair[0]);
@@ -226,6 +227,47 @@ class HouseView {
       return pair;
     });
     this.root.append(glow, core);
+  }
+
+  /** Put a ring around these bulbs (numbered from 1). */
+  setPicked(bulbs) {
+    const picked = new Set(bulbs ?? []);
+    this.dots.forEach(([, core], i) => core.classList.toggle("picked", picked.has(i + 1)));
+  }
+
+  /** The bulb nearest to a tap, or null when the tap is far from every bulb. */
+  bulbAt(ev) {
+    const at = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(this.root.getScreenCTM().inverse());
+    let [best, distance] = [null, 6];
+    this.points.forEach(([x, y], i) => {
+      const d = Math.hypot(x - at.x, y + 0.4 - at.y);
+      if (d < distance) [best, distance] = [i + 1, d];
+    });
+    return best;
+  }
+
+  /** Tapping gives onbulb(number, isFirst); with sweep() true, dragging gives every bulb passed. */
+  onBulb(onbulb, sweep = () => true) {
+    let last = null;
+    this.root.addEventListener("pointerdown", (ev) => {
+      const bulb = this.bulbAt(ev);
+      if (bulb === null || ev.button || !sweep()) return;
+      this.root.setPointerCapture(ev.pointerId);
+      last = bulb;
+      onbulb(bulb, true);
+    });
+    this.root.addEventListener("pointermove", (ev) => {
+      const bulb = last === null ? null : this.bulbAt(ev);
+      if (bulb === null || bulb === last) return;
+      const step = bulb > last ? 1 : -1;
+      for (let b = last + step; b !== bulb + step; b += step) onbulb(b, false);
+      last = bulb;
+    });
+    for (const name of ["pointerup", "pointercancel"]) this.root.addEventListener(name, () => { last = null; });
+    this.root.addEventListener("click", (ev) => {
+      const bulb = sweep() ? null : this.bulbAt(ev);
+      if (bulb !== null) onbulb(bulb, true);
+    });
   }
 
   /** colors: one hex color per bulb, or null where it isn't known. */
@@ -242,7 +284,11 @@ class HouseView {
   }
 }
 
-/** Plays an animation or scene on a house view. The frames come from Home Assistant. */
+const toHex = (color) => color.map((c) => c.toString(16).padStart(2, "0")).join("");
+
+/** Shows looks on a house view, moving where they move. A layer is { bulbs, look }, with bulbs
+ *  numbered from 1 or null for all, or { colors } with a function that gives one per bulb.
+ *  The frames come from Home Assistant. */
 class Player {
   constructor(view, ask) {
     this.view = view;
@@ -251,37 +297,108 @@ class Player {
   }
 
   /** Resolves to true once it plays, or false when its colors aren't known. */
-  async play(name, brightness = 255) {
+  async play(layers, brightness = 255) {
     this.brightness = brightness;
-    if (this.name === name) return this.playing;
+    const key = JSON.stringify(layers);
+    if (this.key === key) return this.playing;
     this.stop();
-    this.name = name;
-    this.playing = this.start(name);
+    this.key = key;
+    this.playing = this.start(layers, key);
     return this.playing;
   }
 
-  async start(name) {
+  async frames(effect, count) {
+    const name = `${count}:${effect}`;
     if (!this.cache.has(name)) {
-      const answer = await this.ask("preview", { effect: name }).catch(() => ({}));
-      this.cache.set(name, answer);
-      if (this.cache.size > 8) this.cache.delete(this.cache.keys().next().value);
+      if (this.cache.size > 12) this.cache.delete(this.cache.keys().next().value);
+      this.cache.set(name, this.ask("preview", { effect, count }).catch(() => ({})));
     }
-    if (this.name !== name) return false;
-    const { frames, interval } = this.cache.get(name) ?? {};
-    if (!frames) return false;
-    let step = 0;
-    const draw = () => this.view.setColors(frames[step++ % frames.length], this.brightness);
+    return this.cache.get(name);
+  }
+
+  async start(layers, key) {
+    const total = this.view.dots.length;
+    const ready = await Promise.all(layers.map(async (layer) => {
+      if (layer.colors) return layer;
+      const bulbs = layer.bulbs ?? Array.from({ length: total }, (_, i) => i + 1);
+      const { type, rgb: color, effect } = layer.look;
+      if (type !== "effect") return { bulbs, color: type === "off" ? "000000" : toHex(color) };
+      return { bulbs, ...(await this.frames(effect, Math.max(1, bulbs.length))) };
+    }));
+    if (this.key !== key) return false;
+    if (ready.some((layer) => !layer.colors && !layer.color && !layer.frames)) return false;
+    const begin = performance.now();
+    const draw = () => {
+      const time = (performance.now() - begin) / 1000;
+      const shown = Array(total).fill("000000");
+      for (const layer of ready) {
+        if (layer.colors) {
+          layer.colors().forEach((c, i) => { shown[i] = c ?? "000000"; });
+          continue;
+        }
+        const frame = layer.frames?.[Math.floor(time / layer.interval) % layer.frames.length];
+        layer.bulbs.forEach((bulb, i) => { if (bulb <= total) shown[bulb - 1] = frame ? frame[i] : layer.color; });
+      }
+      this.view.setColors(shown, this.brightness);
+    };
     draw();
-    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      this.timer = setInterval(draw, interval * 1000);
-    }
+    const moving = ready.some((layer) => layer.frames || layer.colors);
+    if (moving && !matchMedia("(prefers-reduced-motion: reduce)").matches) this.timer = setInterval(draw, 100);
     return true;
   }
 
   stop() {
     clearInterval(this.timer);
-    this.name = this.playing = null;
+    this.key = this.playing = null;
   }
+}
+
+/** [1, 2, 3, 9] -> "1-3, 9", and back. */
+function rangesText(bulbs) {
+  const runs = [];
+  for (const b of [...bulbs].sort((x, y) => x - y)) {
+    const run = runs[runs.length - 1];
+    if (run && run[1] === b - 1) run[1] = b;
+    else runs.push([b, b]);
+  }
+  return runs.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(", ");
+}
+function parseRanges(text, most) {
+  const bulbs = new Set();
+  for (const part of text.split(/[,;]/)) {
+    const match = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    if (!match) continue;
+    const [a, b] = [Number(match[1]), Number(match[2] ?? match[1])].sort((x, y) => x - y);
+    for (let i = Math.max(1, a); i <= Math.min(most, b); i++) bulbs.add(i);
+  }
+  return bulbs;
+}
+
+/** What can be controlled by name, the same as groups.py: pieces with bulbs, then groups. */
+function partsOf(house, groups, lights) {
+  const parts = [];
+  const lit = house.pieces.filter((piece) => piece.bulbs);
+  const seen = {};
+  let first = 1;
+  for (const piece of lit) {
+    seen[piece.type] = (seen[piece.type] ?? 0) + 1;
+    const several = lit.filter((other) => other.type === piece.type).length > 1;
+    const bulbs = Array.from({ length: piece.bulbs }, (_, i) => first + i).filter((b) => b <= lights);
+    const label = PIECES[piece.type].short ?? PIECES[piece.type].label;
+    parts.push({ ref: `piece:${piece.id}`, name: piece.name || (several ? `${label} ${seen[piece.type]}` : label), bulbs });
+    first += piece.bulbs;
+  }
+  const collect = (ref, path) => {
+    const piece = parts.find((p) => p.ref === ref && ref.startsWith("piece:"));
+    if (piece) return piece.bulbs;
+    const group = path.includes(ref) ? null : groups.find((g) => `group:${g.id}` === ref);
+    return group ? [...group.bulbs, ...group.parts.flatMap((part) => collect(part, [...path, ref]))] : [];
+  };
+  const mine = groups.map((g) => {
+    const bulbs = [...new Set(collect(`group:${g.id}`, []))].filter((b) => b <= lights).sort((a, b) => a - b);
+    return { ref: `group:${g.id}`, name: g.name, bulbs, group: g };
+  });
+  return [...parts, ...mine];
 }
 
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -414,6 +531,8 @@ const STYLES = `
   .corner { stroke: #1d2546; stroke-width: .25; } .ground { stroke: #141a35; stroke-width: 1.6; }
   .roof { fill: none; stroke: #c9d0ea; stroke-width: .42; stroke-linejoin: round; stroke-linecap: round; }
   .glow { filter: blur(.4px); }
+  .picked { stroke: #fff; stroke-width: .26; }
+  .house.picking { touch-action: none; cursor: pointer; }
   button, input, select { font: inherit; color: inherit; }
   button { cursor: pointer; border: 1px solid var(--divider-color); background: transparent; border-radius: 18px; min-height: 36px; padding: 6px 14px; }
   button:hover { border-color: var(--primary-color); }
@@ -452,6 +571,7 @@ class EavesBase extends HTMLElement {
   }
 
   get hass() { return this._hass; }
+  get parts() { return partsOf(this.light.house, this.light.groups, this.light.lights); }
   get state() { return this._hass?.states[this.light?.entity_id]; }
 
   connectedCallback() { this.start(); }
@@ -502,7 +622,8 @@ class EavesBase extends HTMLElement {
   async drawLive() {
     const { bulbs, brightness, scene } = this.live;
     if (scene) {
-      if (await this.player.play(scene, brightness) || this.live.scene !== scene) return;
+      const whole = [{ bulbs: null, look: { type: "effect", effect: scene } }];
+      if (await this.player.play(whole, brightness) || this.live.scene !== scene) return;
     } else {
       this.player.stop();
     }
@@ -574,6 +695,7 @@ class EavesBase extends HTMLElement {
   nowPlaying() {
     if (!this.state || this.state.state === "unavailable") return "Not available";
     if (this.state.state !== "on") return "Off";
+    if (this.live?.mixed) return "Your own mix";
     const effect = this.state.attributes.effect;
     return effect && effect !== "off" ? effect : "On";
   }
@@ -622,6 +744,7 @@ class EavesPanel extends EavesBase {
           this.light = this.lights[ev.target.selectedIndex];
           this.changed = false;
           this.plan = null;
+          this.scope = null;
           this.build();
           this.subscribe();
         },
@@ -672,6 +795,8 @@ class EavesPanel extends EavesBase {
   buildHome() {
     this.makeView("Your house with its lights");
     this.view.setHouse(this.light.house);
+    this.view.onBulb((bulb, isFirst) => this.tapBulb(bulb, isFirst), () => Boolean(this.scope?.bulbs));
+    this.scopeBox = el("section");
     this.status = el("div", { class: "grow" });
     this.go = el("button", { class: "main", hidden: true }, "Turn on");
     this.cancel = el("button", { hidden: true, onclick: () => { this.endPreview(); this.update(); } }, "Back to live");
@@ -689,26 +814,108 @@ class EavesPanel extends EavesBase {
       el("section", { class: "stage" },
         el("div", { class: "sky" }, this.view.root),
         el("div", { class: "row bar", "aria-live": "polite" }, this.status, this.cancel, this.go)),
+      this.scopeBox,
       el("section", {}, this.basics(),
         el("div", { class: "colors" }, this.wheel.root,
-          el("div", {}, el("p", { class: "muted" }, "Drag around the wheel for any color, or pick one here."),
+          el("div", {}, this.colorHint = el("p", { class: "muted" }),
             el("div", { class: "row" }, ...SWATCHES.map(([name, hex]) => el("button", {
               class: "swatch", title: name, "aria-label": name, style: `background:#${hex}`,
               onclick: () => this.color(rgb(hex)),
-            })))))),
+            }))), this.darken = el("button", { class: "darken", onclick: () => this.paint({ type: "off" }) })))),
       this.favoriteBox,
       el("section", {}, el("h2", {}, "Animations"),
         el("p", { class: "muted" }, "Pick an animation or scene to see it on your house first."), this.animations),
-      el("section", {}, el("div", { class: "row" }, el("h2", { class: "grow" }, "Govee scenes"), this.search),
+      this.wholeOnly = el("section", {}, el("p", { class: "muted last" }, "Govee scenes always cover the whole house. Pick Whole house above to use them.")),
+      this.sceneBox = el("section", {}, el("div", { class: "row" }, el("h2", { class: "grow" }, "Govee scenes"), this.search),
         this.light.scenes.length ? null
           : el("p", { class: "muted" }, "The scene list hasn't been downloaded yet. Reload this page in a minute."),
         this.categories, this.scenes),
     );
-    this.update();
+    this.drawScope();
     this.showLive();
   }
 
+  // What the colors and animations apply to: null for the whole house, { ref } for a piece or
+  // group, { bulbs } for bulbs picked one by one.
+
+  /** The bulbs being changed, or null for all. */
+  get chosen() {
+    if (!this.scope) return null;
+    return this.scope.bulbs ? [...this.scope.bulbs].sort((a, b) => a - b)
+      : this.parts.find((p) => p.ref === this.scope.ref)?.bulbs ?? null;
+  }
+
+  setScope(scope) {
+    this.scope = scope;
+    this.endPreview();
+    this.drawScope();
+  }
+
+  tapBulb(bulb, isFirst) {
+    if (this.scope?.bulbs) {
+      if (isFirst) this.adding = !this.scope.bulbs.has(bulb);
+      this.scope.bulbs[this.adding ? "add" : "delete"](bulb);
+      this.setScope(this.scope);
+      return;
+    }
+    const piece = this.parts.find((p) => p.ref.startsWith("piece:") && p.bulbs.includes(bulb));
+    if (piece) this.setScope(this.scope?.ref === piece.ref ? null : { ref: piece.ref });
+  }
+
+  drawScope() {
+    if (this.scope?.ref && !this.chosen) this.scope = null; // removed since
+    const admin = this._hass.user?.is_admin;
+    const { scope } = this;
+    const parts = this.parts.filter((p) => p.bulbs.length);
+    const chip = (label, on, onclick) => el("button", { "aria-pressed": String(on), onclick }, label);
+    const picking = scope?.bulbs;
+    this.view.root.classList.toggle("picking", Boolean(picking));
+    this.view.setPicked(this.chosen);
+    this.scopeBox.replaceChildren(...[
+      el("h2", {}, "What to change"),
+      el("div", { class: "chips choice" },
+        chip("Whole house", !scope, () => this.setScope(null)),
+        ...parts.map((p) => chip(p.name, scope?.ref === p.ref, () => this.setScope({ ref: p.ref }))),
+        chip("Pick bulbs", Boolean(picking), () => this.setScope({ bulbs: new Set(this.chosen ?? []) }))),
+      picking ? el("div", { class: "row part" },
+        el("label", { class: "field" }, "Bulbs", el("input", {
+          type: "text", class: "ranges", value: rangesText(picking), placeholder: "1-8, 12", inputMode: "text",
+          onchange: (ev) => this.setScope({ bulbs: parseRanges(ev.target.value, this.light.lights) }),
+        })),
+        el("button", { disabled: !picking.size, onclick: () => this.setScope({ bulbs: new Set() }) }, "Clear"),
+        admin ? el("button", { disabled: !picking.size, onclick: () => this.editGroup({ bulbs: this.chosen }) }, "Save as a group") : null) : null,
+      el("p", { class: "muted under-chips" }, picking
+        ? "Tap bulbs in the picture to add or remove them, or drag along them."
+        : "Tap a part of the house in the picture to change only that part. The rest stays as it is."),
+    ].filter(Boolean));
+    const name = scope?.ref ? parts.find((p) => p.ref === scope.ref)?.name : null;
+    this.colorHint.textContent = !scope ? "Drag around the wheel for any color, or pick one here."
+      : name ? `These colors change only ${name}.` : "These colors change only the picked bulbs.";
+    this.darken.hidden = !scope;
+    this.darken.textContent = name ? `Turn off ${name}` : "Turn off these bulbs";
+    this.sceneBox.hidden = Boolean(scope);
+    this.wholeOnly.hidden = !scope;
+    this.update();
+  }
+
+  async paint(look) {
+    const bulbs = this.chosen;
+    if (!bulbs?.length) {
+      this.say("Pick some bulbs first.");
+      return false;
+    }
+    this.endPreview();
+    try {
+      await this.ask("paint", { entry_id: this.light.entry_id, bulbs, look });
+      return true;
+    } catch (err) {
+      this.say(err.message);
+      return false;
+    }
+  }
+
   color(color) {
+    if (this.scope) return this.paint({ type: "color", rgb: color });
     this.endPreview();
     return this.turn(true, { rgb_color: color });
   }
@@ -727,7 +934,7 @@ class EavesPanel extends EavesBase {
   listEffects() {
     const { favorites, animations, scenes, categories } = this.light;
     const find = this.search.value.trim().toLowerCase();
-    const known = favorites.filter((n) => animations.includes(n) || scenes.includes(n));
+    const known = favorites.filter((n) => animations.includes(n) || (!this.scope && scenes.includes(n)));
     this.favoriteBox.hidden = !known.length;
     this.favorites.replaceChildren(...known.map((n) => this.chip(n)));
     this.animations.replaceChildren(...animations.map((n) => this.chip(n)));
@@ -767,14 +974,24 @@ class EavesPanel extends EavesBase {
     this.picked = name;
     this.go.onclick = async () => {
       this.go.disabled = true;
-      const worked = await this.turn(true, { effect: name });
+      const worked = await (this.scope ? this.paint({ type: "effect", effect: name }) : this.turn(true, { effect: name }));
       this.go.disabled = false;
       if (worked) this.endPreview();
       this.update();
     };
     this.drawable = true;
     this.update();
-    this.player.play(name).then((worked) => {
+    const look = { type: "effect", effect: name };
+    const bulbs = this.chosen;
+    if (bulbs && !bulbs.length) {
+      this.picked = null;
+      this.update();
+      return this.say("Pick some bulbs first.");
+    }
+    // Under a part, the rest goes on as it is. A Govee scene can't.
+    const now = { colors: () => (this.live?.scene ? [] : this.live?.bulbs ?? []) };
+    const layers = bulbs ? [now, { bulbs, look }] : [{ bulbs: null, look }];
+    this.player.play(layers).then((worked) => {
       if (worked || this.picked !== name) return;
       this.drawable = false;
       this.update();
@@ -791,7 +1008,7 @@ class EavesPanel extends EavesBase {
   update() {
     if (!this.power || this.tab !== "home") return;
     this.syncBasics();
-    if (this.nowPlaying() === "On") this.wheel.follow(this.state.attributes.hs_color);
+    if (this.nowPlaying() === "On" && !this.scope) this.wheel.follow(this.state.attributes.hs_color);
     this.listEffects();
     this.go.hidden = this.cancel.hidden = !this.picked;
     const line = (title, text) => this.status.replaceChildren(
@@ -803,7 +1020,8 @@ class EavesPanel extends EavesBase {
     } else if (this.picked) {
       line(this.picked, "This scene can't be drawn. The picture still shows your lights now.");
     } else {
-      line(`Now: ${this.nowPlaying()}`, this.live?.scene ? about : "");
+      line(`Now: ${this.nowPlaying()}`, this.live?.scene
+        ? (this.scope ? "A Govee scene stops when you change a part, and the rest goes dark." : about) : "");
     }
   }
 
@@ -811,6 +1029,10 @@ class EavesPanel extends EavesBase {
     if (!this.view || !this.live || (this.picked && this.drawable) || this.tab !== "home") return;
     this.drawLive();
     if (this.power) this.syncBasics();
+    if (this.live.mixed !== this.wasMixed) {
+      this.wasMixed = this.live.mixed;
+      this.update();
+    }
   }
 
   // --- settings: the house builder ------------------------------------------------------------------
@@ -844,8 +1066,102 @@ class EavesPanel extends EavesBase {
         this.pieces,
         el("div", { class: "chips" }, ...Object.entries(PIECES).map(([type, info]) =>
           el("button", { onclick: () => this.addPiece(type) }, `+ ${info.label}`)))),
+      this.groupBox = el("section"),
     );
     this.listPieces();
+    this.listGroups();
+  }
+
+  listGroups() {
+    const mine = this.parts.filter((p) => p.group);
+    this.groupBox.replaceChildren(
+      el("div", { class: "row" }, el("h2", { class: "grow" }, "Groups"),
+        el("button", { class: "main", onclick: () => this.editGroup() }, "Add a group")),
+      el("p", { class: "muted" }, "Every piece above can already be controlled on its own. Make a group for anything else: any bulbs, several pieces together, or other groups."),
+      el("ul", { class: "list" }, ...mine.map((p) => el("li", {},
+        el("div", { class: "grow" }, el("strong", {}, p.name),
+          el("div", { class: "muted" }, p.bulbs.length ? `Bulbs ${rangesText(p.bulbs)}` : "No bulbs")),
+        el("button", { "aria-label": `Edit ${p.name}`, onclick: () => this.editGroup(p.group) }, "Edit")))));
+  }
+
+  /** Add or change a group: bulbs, pieces of the house and other groups. */
+  editGroup(given = {}) {
+    const isNew = !given.id;
+    const group = { id: given.id ?? newId(), name: given.name ?? "" };
+    const [bulbs, parts] = [new Set(given.bulbs ?? []), new Set(given.parts ?? [])];
+    const { house, groups, lights } = this.light;
+    const others = groups.filter((g) => g.id !== group.id);
+    const result = () => ({ ...group, bulbs: [...bulbs].sort((a, b) => a - b), parts: [...parts] });
+    // Not the groups that contain this one: a group can't contain itself.
+    const contains = (g) => g.parts.some((ref) => ref === `group:${group.id}`
+      || others.some((o) => `group:${o.id}` === ref && contains(o)));
+    const choices = partsOf(house, others, lights).filter((p) => !p.group || !contains(p.group));
+    const view = new HouseView("Tap bulbs to add or remove them");
+    view.setHouse(house);
+    view.root.classList.add("picking");
+    const problem = el("p", { class: "problem", role: "alert", hidden: true });
+    const ranges = el("input", {
+      type: "text", class: "ranges", placeholder: "1-8, 12", "aria-label": "Single bulbs",
+      onchange: () => { bulbs.clear(); for (const b of parseRanges(ranges.value, lights)) bulbs.add(b); draw(); },
+    });
+    const draw = () => {
+      const all = partsOf(house, [...others, result()], lights).find((p) => p.ref === `group:${group.id}`).bulbs;
+      view.setPicked(all);
+      view.setColors(Array.from({ length: lights }, (_, i) => (all.includes(i + 1) ? "ffaa50" : "000000")));
+      ranges.value = rangesText(bulbs);
+    };
+    let adding = true;
+    view.onBulb((bulb, isFirst) => {
+      if (isFirst) adding = !bulbs.has(bulb);
+      bulbs[adding ? "add" : "delete"](bulb);
+      draw();
+    });
+    const name = el("input", { type: "text", maxLength: 60, value: group.name, "aria-label": "Name", placeholder: "For example: Garage" });
+    const save = el("button", { class: "main" }, "Save");
+    const store = async (list) => {
+      save.disabled = true;
+      try {
+        await this.ask("save_groups", { entry_id: this.light.entry_id, groups: list });
+        this.light.groups = list;
+        dialog.close();
+        if (this.tab === "settings") this.listGroups();
+        else this.setScope(list.some((g) => g.id === group.id) ? { ref: `group:${group.id}` } : null);
+      } catch (err) {
+        problem.textContent = err.message;
+        problem.hidden = false;
+      }
+      save.disabled = false;
+    };
+    const form = el("form", {
+      onsubmit: (ev) => {
+        ev.preventDefault();
+        group.name = name.value.trim();
+        const fail = !group.name ? "Give the group a name." : !bulbs.size && !parts.size ? "Pick some bulbs or parts." : "";
+        problem.textContent = fail;
+        problem.hidden = !fail;
+        if (!fail) store(isNew ? [...groups, result()] : groups.map((g) => (g.id === group.id ? result() : g)));
+      },
+    },
+    el("h2", {}, isNew ? "New group" : "Edit group"), name,
+    el("div", { class: "sky part" }, view.root),
+    el("p", { class: "muted under-chips" }, "Tap bulbs to add or remove them, or drag along them."),
+    el("div", { class: "part" }, el("label", { class: "field" }, "Bulbs", ranges)),
+    el("h3", {}, "Also include"),
+    el("div", { class: "chips choice" }, ...choices.map((p) => el("button", {
+      type: "button", "aria-pressed": String(parts.has(p.ref)),
+      onclick: (ev) => {
+        parts[parts.has(p.ref) ? "delete" : "add"](p.ref);
+        ev.target.setAttribute("aria-pressed", String(parts.has(p.ref)));
+        draw();
+      },
+    }, p.name))),
+    problem,
+    el("div", { class: "row actions" },
+      isNew ? null : el("button", { type: "button", onclick: () => store(others) }, "Delete"),
+      el("span", { class: "grow" }),
+      el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
+    const dialog = this.openDialog("Group", () => {}, form);
+    draw();
   }
 
   get left() {
@@ -902,7 +1218,10 @@ class EavesPanel extends EavesBase {
           this.listPieces();
         }),
         el("span", { class: "dot", style: colors[i] ? `background:#${colors[i]}` : "" }),
-        el("strong", { class: "grow" }, info.label),
+        el("div", { class: "grow" }, el("strong", {}, info.label), info.bulbs ? el("input", {
+          type: "text", maxLength: 60, value: piece.name ?? "", placeholder: "Name (optional)", "aria-label": `Name of ${info.label}`,
+          oninput: (ev) => { piece.name = ev.target.value.trim(); this.edited(); },
+        }) : null),
         info.bulbs ? number("Bulbs", "bulbs", 0, 255) : null,
         info.bulbs ? el("button", {
           class: "rest", title: "Make this piece take up exactly the bulbs that are left",
@@ -921,7 +1240,7 @@ class EavesPanel extends EavesBase {
 
   addPiece(type) {
     const bulbs = PIECES[type].bulbs ? Math.max(0, this.left) : 0;
-    this.draft.pieces.push({ type, bulbs, angle: 35, length: 4 });
+    this.draft.pieces.push({ id: newId(), type, bulbs, angle: 35, length: 4 });
     this.edited();
     this.listPieces();
   }
@@ -929,7 +1248,7 @@ class EavesPanel extends EavesBase {
   useTemplate(shape) {
     const each = Math.floor(this.light.lights / shape.length);
     this.draft.pieces = shape.map(([type], i) => ({
-      type, angle: 35, length: 4,
+      id: newId(), type, angle: 35, length: 4,
       bulbs: i === shape.length - 1 ? this.light.lights - each * (shape.length - 1) : each,
     }));
     this.edited();
@@ -942,6 +1261,7 @@ class EavesPanel extends EavesBase {
       this.light.house = structuredClone(this.draft);
       this.changed = false;
       this.drawDraft();
+      this.listGroups();
       this.say("Your house is saved.");
     } catch (err) {
       this.say(err.message);
@@ -1064,13 +1384,14 @@ class EavesPanel extends EavesBase {
       }
     }
     parts.push(rule.hours ? `${this.moment(rule.hours.start)} to ${this.moment(rule.hours.end)}`
-      : rule.look.type === "off" ? "all evening" : "whenever the lights are scheduled on");
+      : rule.look.type === "off" && !rule.look.parts ? "all evening" : "whenever the lights are scheduled on");
     return parts.join(" · ");
   }
 
-  lookName({ type, effect, brightness }) {
-    if (type === "off") return "Off";
-    return `${type === "effect" ? effect : "One color"}${brightness < 100 ? `, ${brightness}%` : ""}`;
+  lookName(look) {
+    const { type, effect, brightness } = look;
+    const main = type === "off" ? "Off" : `${type === "effect" ? effect : "One color"}${brightness < 100 ? `, ${brightness}%` : ""}`;
+    return main + this.partNames(look);
   }
 
   drawCalendar() {
@@ -1100,6 +1421,7 @@ class EavesPanel extends EavesBase {
     const { now, next } = plan;
     const nextText = next ? `Next: ${next.name}, ${this.longDay(next.day).replace(/^To/, "to")} at ${this.clock(next.start)}.` : "";
     const rules = plan.rules.filter((r) => !r.date);
+    if (!this.light) return;
     this.calendarBox.replaceChildren(
       el("section", {},
         el("strong", {}, now ? `${now.name} until ${this.clock(now.end)}` : "Nothing scheduled right now"),
@@ -1173,26 +1495,33 @@ class EavesPanel extends EavesBase {
     const view = new HouseView("How it looks on your house");
     view.setHouse(this.light.house);
     const player = new Player(view, (type, data) => this.ask(type, { entry_id: this.light.entry_id, ...data }));
+    const whole = () => look.type === "effect" && this.light.scenes.includes(look.effect);
     const draw = () => {
-      const level = (look.brightness * 255) / 100;
-      const all = (color) => view.setColors(Array(this.light.lights).fill(color), level);
-      if (look.type === "effect" && look.effect) {
-        player.play(look.effect, level).then((ok) => { if (!ok && player.name === look.effect) all(null); });
-        return;
+      const layers = [{ bulbs: null, look }];
+      if (!whole()) {
+        for (const part of look.parts ?? []) {
+          const bulbs = this.parts.find((p) => p.ref === part.part)?.bulbs;
+          if (bulbs?.length) layers.push({ bulbs, look: part });
+        }
       }
-      player.stop();
-      all(look.type === "off" ? "000000" : look.rgb.map((c) => c.toString(16).padStart(2, "0")).join(""));
+      const level = (look.brightness * 255) / 100;
+      const key = JSON.stringify(layers);
+      player.play(structuredClone(layers), level).then((ok) => {
+        if (!ok && player.key === key) view.setColors(Array(this.light.lights).fill(null), level);
+      });
     };
-
-    const wheel = new ColorWheel(async (color) => { look.rgb = color; draw(); });
-    wheel.set(...toHs(look.rgb));
-    const colorBox = el("div", { class: "colors small" }, wheel.root,
-      el("div", { class: "row" }, ...SWATCHES.map(([label, hex]) => el("button", {
-        type: "button", class: "swatch", title: label, "aria-label": label, style: `background:#${hex}`,
-        onclick: () => { look.rgb = rgb(hex); wheel.set(...toHs(look.rgb)); draw(); },
-      }))));
+    const colorPicker = (target) => {
+      const wheel = new ColorWheel(async (color) => { target.rgb = color; draw(); });
+      wheel.set(...toHs(target.rgb));
+      return el("div", { class: "colors small" }, wheel.root,
+        el("div", { class: "row" }, ...SWATCHES.map(([label, hex]) => el("button", {
+          type: "button", class: "swatch", title: label, "aria-label": label, style: `background:#${hex}`,
+          onclick: () => { target.rgb = rgb(hex); wheel.set(...toHs(target.rgb)); draw(); },
+        }))));
+    };
+    const colorBox = colorPicker(look);
     const groups = [["Favorites", favorites.filter((n) => known.includes(n))], ["Animations", animations], ...categories];
-    const effect = el("select", { "aria-label": "Effect", onchange: (ev) => { look.effect = ev.target.value; draw(); } },
+    const effect = el("select", { "aria-label": "Effect", onchange: (ev) => { look.effect = ev.target.value; show(); } },
       ...groups.filter(([, list]) => list.length).map(([label, list]) => el("optgroup", { label }, ...list.map((n) => el("option", { value: n }, n)))));
     if (look.effect) effect.value = look.effect;
     const levelText = el("span", { class: "muted" }, `${look.brightness}%`);
@@ -1204,16 +1533,72 @@ class EavesPanel extends EavesBase {
       if (look.type === "effect" && !look.effect) look.effect = effect.value;
       colorBox.hidden = look.type !== "color";
       effect.hidden = look.type !== "effect";
-      level.hidden = look.type === "off";
+      level.hidden = look.type === "off" && !look.parts?.length;
+      partBox.hidden = whole();
+      sceneNote.hidden = !whole();
       draw();
     };
+    // Something else on part of the house.
+    const sceneNote = el("p", { class: "muted" }, "Govee scenes always cover the whole house.");
+    const partList = el("div");
+    const listParts = () => {
+      partList.replaceChildren(...(look.parts ?? []).map((part) => {
+        const known = this.parts.filter((p) => p.bulbs.length);
+        const colors = colorPicker(part);
+        colors.hidden = part.type !== "color";
+        const value = part.type === "effect" ? `effect:${part.effect}` : part.type;
+        const what = el("select", {
+          "aria-label": "What to show there",
+          onchange: (ev) => {
+            [part.type, part.effect = ""] = ev.target.value.split(":");
+            colors.hidden = part.type !== "color";
+            draw();
+          },
+        }, ...[["color", "One color"], ["off", "Off"], ...animations.map((n) => [`effect:${n}`, n])]
+          .map(([id, text]) => el("option", { value: id, selected: id === value }, text)));
+        const where = el("select", { "aria-label": "Part of the house", onchange: (ev) => { part.part = ev.target.value; draw(); } },
+          known.some((p) => p.ref === part.part) ? null : el("option", { value: part.part, selected: true }, "Removed part"),
+          ...known.map((p) => el("option", { value: p.ref, selected: p.ref === part.part }, p.name)));
+        return el("div", { class: "partrow" }, el("div", { class: "row" }, where, what, el("button", {
+          type: "button", "aria-label": "Remove this part",
+          onclick: () => {
+            look.parts = look.parts.filter((other) => other !== part);
+            if (!look.parts.length) delete look.parts;
+            listParts();
+            show();
+          },
+        }, "✕")), colors);
+      }));
+    };
+    const partBox = el("div", { class: "part" }, partList, el("button", {
+      type: "button",
+      onclick: () => {
+        const known = this.parts.filter((p) => p.bulbs.length);
+        const free = known.find((p) => !look.parts?.some((part) => part.part === p.ref)) ?? known[0];
+        look.parts = [...(look.parts ?? []), { part: free.ref, type: "color", rgb: [255, 0, 0], effect: "" }];
+        listParts();
+        show();
+      },
+    }, "+ Something else on a part"));
+    listParts();
     return {
       show, picture: el("div", { class: "sky" }, view.root),
-      fields: el("div", { class: "part" }, colorBox, effect, level), stop: () => player.stop(),
+      fields: el("div", { class: "part" }, colorBox, effect, level, partBox, sceneNote), stop: () => player.stop(),
     };
   }
 
+  /** "Off, Peak different" */
+  partNames(look) {
+    if (!look.parts?.length || this.light.scenes.includes(look.effect)) return "";
+    const names = look.parts.map((part) => this.parts.find((p) => p.ref === part.part)?.name).filter(Boolean);
+    return names.length ? ` + ${names.join(", ")}` : "";
+  }
+
   lookTitle(look) {
+    return this.mainTitle(look) + this.partNames(look);
+  }
+
+  mainTitle(look) {
     return look.type === "effect" ? look.effect : look.type === "off" ? "Off" : "One color";
   }
 
@@ -1316,9 +1701,9 @@ class EavesPanel extends EavesBase {
       onsubmit: (ev) => {
         ev.preventDefault();
         if (look.type === "effect" && !look.effect) return fail("There are no effects to pick yet.");
-        if (look.type !== "off" && !ownHours && from === to && !slots.length) return fail("Nothing is scheduled this day, so set the hours.");
+        if ((look.type !== "off" || look.parts) && !ownHours && from === to && !slots.length) return fail("Nothing is scheduled this day, so set the hours.");
         const made = {
-          id: newId(), name: this.lookTitle(look), enabled: true, date: from, until: to,
+          id: newId(), name: this.lookTitle(look).slice(0, 60), enabled: true, date: from, until: to,
           days: [0, 1, 2, 3, 4, 5, 6], season: null, hours: ownHours ? hours : null, look,
         };
         // One with its own hours can go on top of another change; otherwise it replaces them.
@@ -1399,7 +1784,7 @@ class EavesPanel extends EavesBase {
         if (look.type === "effect" && !look.effect) return fail("There are no effects to pick yet.");
         const { colors, ...clean } = rule;
         Object.assign(clean, {
-          name: name.value.trim() || this.lookTitle(look),
+          name: name.value.trim() || this.lookTitle(look).slice(0, 60),
           hours: ownHours ? hours : null, season: seasonal ? season : null,
         });
         // New ones go first, so they show up right away.
@@ -1464,6 +1849,9 @@ const PANEL_STYLES = `
   .handle { border: 0; padding: 6px 8px; margin-left: -8px; font-size: 20px; line-height: 1; color: var(--secondary-text-color); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
   .dragging { position: relative; z-index: 1; background: var(--ha-card-background, var(--card-background-color)); box-shadow: 0 2px 12px rgba(0,0,0,.45); }
   .dragging .handle { cursor: grabbing; }
+  .darken { margin-top: 12px; } .under-chips { margin: 12px 0 0; } .ranges { width: 180px !important; }
+  .partrow { border-top: 1px solid var(--divider-color); padding: 12px 0; } .partrow .colors { margin: 12px 0 0; }
+  .pieces input[type=text] { display: block; margin-top: 6px; max-width: 260px; }
   .gear { font-size: 22px; line-height: 1; padding: 4px 12px; }
   .under { margin: 4px 8px 4px; } .last { margin-bottom: 0; }
   h2.grow { margin: 0; } .grow { flex: 1; min-width: 0; }

@@ -13,7 +13,7 @@ from homeassistant.components.light import ATTR_BRIGHTNESS as LIGHT_BRIGHTNESS
 from homeassistant.components.light import ATTR_RGB_COLOR, EFFECT_OFF
 from homeassistant.const import CONF_HOST, STATE_OFF, STATE_ON, Platform
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, ServiceCall, State
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -30,7 +30,9 @@ from .const import (
     ATTR_COLORS,
     ATTR_DEVICE_ID,
     ATTR_EFFECT,
+    ATTR_GROUP,
     ATTR_HOLD,
+    ATTR_LIGHTS,
     ATTR_REVERSE,
     ATTR_RGB,
     ATTR_SEGMENTS,
@@ -52,6 +54,7 @@ from .const import (
     MODELS,
     SERVICE_IDENTIFY_LIGHTS,
     SERVICE_IDENTIFY_SEGMENTS,
+    SERVICE_SET_LIGHTS,
     SERVICE_SET_PATTERN,
     SERVICE_SET_SEGMENTS,
     SERVICE_STREAM_EFFECT,
@@ -87,6 +90,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
         lights=int(entry_option(entry, CONF_LIGHTS, 0)),
         repeat=int(entry_option(entry, CONF_REPEAT, DEFAULT_REPEAT)),
     )
+    device.entry_id = entry.entry_id
     await device.async_start()
     entry.runtime_data = device
     # The device exists even without segment entities, so services can target it.
@@ -138,7 +142,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
             hass, check, timedelta(seconds=ADDRESS_CHECK), cancel_on_shutdown=True
         )
     )
-    calendar = Calendar(hass, entry.entry_id, device, hass.data[HOUSES])
+    houses = hass.data[HOUSES]
+    # Mixes and animations are sent from here, so the lights lost them during a restart.
+    layers = houses.get(entry.entry_id, "layers", [])
+    if layers and device.power and device.on_before_restart:
+        try:
+            await device.async_show_layers(layers)
+        except (HomeAssistantError, ValueError) as err:
+            _LOGGER.warning("Could not show the last look again: %s", err)
+    followed = entry_option(entry, CONF_FOLLOW)
+    state = hass.states.get(followed) if followed else None
+    unknown = followed and (state is None or state.state not in (STATE_ON, STATE_OFF))
+    if layers and unknown and device.on_before_restart:
+        device.layers_to_restore = layers
+    elif layers and not device.layers:
+        houses.set_soon(entry.entry_id, "layers", [])  # or they'd return some other time
+    device.on_layers = lambda shown: houses.set_soon(entry.entry_id, "layers", shown)
+    calendar = Calendar(hass, entry.entry_id, device, houses)
     hass.data[CALENDARS][entry.entry_id] = calendar
     entry.async_on_unload(calendar.async_stop)
     await calendar.async_start()
@@ -365,6 +385,20 @@ STREAM_EFFECT_SCHEMA = vol.Schema(
     }
 )
 DEVICE_ONLY_SCHEMA = vol.Schema(BASE)
+SET_LIGHTS_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            **BASE,
+            vol.Optional(ATTR_GROUP): cv.string,
+            vol.Optional(ATTR_LIGHTS): segment_list,
+            vol.Exclusive(ATTR_RGB, "look"): color,
+            vol.Exclusive(ATTR_EFFECT, "look"): vol.In(list(effects.EFFECTS)),
+            vol.Optional(ATTR_BRIGHTNESS, default=255): BRIGHTNESS,
+        }
+    ),
+    cv.has_at_least_one_key(ATTR_GROUP, ATTR_LIGHTS),
+    cv.has_at_least_one_key(ATTR_RGB, ATTR_EFFECT),
+)
 
 RED, BLUE, WHITE = (255, 0, 0), (0, 0, 255), (255, 255, 255)
 AMBER, DIM = (255, 140, 0), (40, 40, 40)
@@ -467,7 +501,32 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     async def stream_stop(call: ServiceCall) -> None:
         for dev in _devices(hass, call):
-            await dev.async_stream_stop()
+            await dev.async_stop_showing()
+
+    async def set_lights(call: ServiceCall) -> None:
+        """A color or animation on a piece of the house, a group, or bulbs by number."""
+        for dev in _devices(hass, call):
+            count = dev.check_stream()
+            bulbs = set(call.data.get(ATTR_LIGHTS) or ())
+            if ATTR_LIGHTS in call.data and not bulbs:  # "all"
+                bulbs = set(range(1, count + 1))
+            if name := call.data.get(ATTR_GROUP):
+                parts = hass.data[HOUSES].parts(dev.entry_id, count).values()
+                found = [b for label, b in parts if label.lower() == name.strip().lower()]
+                if not found:
+                    names = ", ".join(label for label, _ in parts)
+                    raise ServiceValidationError(f"There is no group {name!r}; there are: {names}")
+                bulbs.update(*found)
+            if wrong := [b for b in bulbs if b > count]:
+                raise ServiceValidationError(
+                    f"Light {min(wrong)} doesn't exist: these lights are set up with {count}"
+                )
+            if effect := call.data.get(ATTR_EFFECT):
+                look = {"type": "effect", "effect": effects.LABELS[effect]}
+            else:
+                rgb = protocol.scale(call.data[ATTR_RGB], call.data[ATTR_BRIGHTNESS])
+                look = {"type": "color", "rgb": rgb}
+            await dev.async_paint(sorted(bulbs), look)
 
     for name, handler, schema in (
         (SERVICE_SET_SEGMENTS, set_segments, SET_SEGMENTS_SCHEMA),
@@ -478,6 +537,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         (SERVICE_IDENTIFY_LIGHTS, identify_lights, DEVICE_ONLY_SCHEMA),
         (SERVICE_STREAM_EFFECT, stream_effect, STREAM_EFFECT_SCHEMA),
         (SERVICE_STREAM_STOP, stream_stop, DEVICE_ONLY_SCHEMA),
+        (SERVICE_SET_LIGHTS, set_lights, SET_LIGHTS_SCHEMA),
     ):
         hass.services.async_register(DOMAIN, name, _wrap(handler), schema=schema)
     return True

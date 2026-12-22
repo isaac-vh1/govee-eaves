@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
+from .groups import parts_of
 
 PIECES = ("straight", "peak", "slope_up", "slope_down", "up", "down", "corner", "gap")
 UNLIT = ("corner", "gap")
@@ -17,6 +18,8 @@ UNLIT = ("corner", "gap")
 PIECE_SCHEMA = vol.Schema(
     {
         vol.Required("type"): vol.In(PIECES),
+        vol.Optional("id"): vol.All(str, vol.Length(min=1, max=64)),
+        vol.Optional("name", default=""): vol.All(str, vol.Strip, vol.Length(max=60)),
         vol.Optional("bulbs", default=0): vol.All(int, vol.Range(min=0, max=255)),
         vol.Optional("angle", default=35): vol.All(vol.Coerce(float), vol.Range(min=5, max=75)),
         vol.Optional("length", default=4): vol.All(vol.Coerce(float), vol.Range(min=1, max=60)),
@@ -32,7 +35,7 @@ HOUSE_SCHEMA = vol.Schema(
 
 
 class Houses:
-    """What the page saves for each set of lights: the house, favorite effects and calendar."""
+    """What the page saves for each set of lights: the house, groups, favorites and calendar."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         self._store: Store[dict[str, dict[str, Any]]] = Store(hass, 1, f"{DOMAIN}.houses")
@@ -43,10 +46,23 @@ class Houses:
 
     def house(self, entry_id: str, lights: int) -> dict[str, Any]:
         """The saved house, or one straight run until there is one."""
-        return self._data.get(entry_id, {}).get("house") or {
+        house = self._data.get(entry_id, {}).get("house") or {
             "pieces": [PIECE_SCHEMA({"type": "straight", "bulbs": lights})],
             "from_right": False,
         }
+        # Houses saved before 0.5.4 have no ids.
+        pieces = [{"id": f"p{i}", **piece} for i, piece in enumerate(house["pieces"])]
+        return {**house, "pieces": pieces}
+
+    def parts(self, entry_id: str, lights: int) -> dict[str, tuple[str, list[int]]]:
+        """The pieces and groups the lights can be controlled by."""
+        return parts_of(self.house(entry_id, lights), self.get(entry_id, "groups", []), lights)
+
+    @callback
+    def set_soon(self, entry_id: str, key: str, value: Any) -> None:
+        """For what changes often: written to disk a little later."""
+        self._data.setdefault(entry_id, {})[key] = value
+        self._store.async_delay_save(lambda: self._data, 5)
 
     def get(self, entry_id: str, key: str, default: Any = None) -> Any:
         return self._data.get(entry_id, {}).get(key, default)

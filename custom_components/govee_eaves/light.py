@@ -69,6 +69,7 @@ class EavesLight(LightEntity, RestoreEntity):
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is not None and last.state == STATE_ON:
+            self._device.on_before_restart = True
             self._device.effect_before_restart = last.attributes.get(ATTR_EFFECT)
         if not self._followed and last is not None:
             self._device.power = last.state == STATE_ON

@@ -196,3 +196,38 @@ stream_stop:
         device:
           integration: govee_eaves
           multiple: true
+
+set_lights:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: govee_eaves
+          multiple: true
+    group:
+      example: Peak
+      selector:
+        text:
+    lights:
+      example: "1-8, 12"
+      selector:
+        text:
+    rgb_color:
+      selector:
+        color_rgb:
+    effect:
+      selector:
+        select:
+          translation_key: effect
+          options:
+            - chase
+            - twinkle
+            - color_wipe
+            - candy_cane
+    brightness:
+      default: 255
+      selector:
+        number:
+          min: 0
+          max: 255

@@ -244,6 +244,36 @@
           "description": "The Govee Eave Lights device(s)."
         }
       }
+    },
+    "set_lights": {
+      "name": "Set lights",
+      "description": "Give a piece of the house, a group or single bulbs their own color or animation. The other bulbs keep what they show.",
+      "fields": {
+        "device_id": {
+          "name": "Lights",
+          "description": "The Govee Eave Lights device(s)."
+        },
+        "group": {
+          "name": "Group",
+          "description": "The name of a group or a piece of your house, as on the Eave lights page."
+        },
+        "lights": {
+          "name": "Bulbs",
+          "description": "Bulb numbers, such as 1-8, 12. Can be combined with a group."
+        },
+        "rgb_color": {
+          "name": "Color",
+          "description": "One color for these bulbs. Black turns them off."
+        },
+        "effect": {
+          "name": "Animation",
+          "description": "An animation for these bulbs, instead of a color."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "0 to 255. Scales the color."
+        }
+      }
     }
   },
   "selector": {

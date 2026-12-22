@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -23,8 +25,9 @@ from homeassistant.util.hass_dict import HassKey
 from . import effects, scene_view
 from .const import DOMAIN
 from .device import GoveeEavesDevice
+from .groups import GROUPS_SCHEMA
 from .house import HOUSE_SCHEMA, UNLIT, Houses
-from .schedule import RULES_SCHEMA, Calendar, Slot
+from .schedule import LOOK_SCHEMA, RULES_SCHEMA, Calendar, Slot
 
 PANEL_URL = "govee-eaves"
 STATIC_URL = "/govee_eaves_static"
@@ -69,6 +72,8 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         ws_save_favorites,
         ws_calendar,
         ws_save_rules,
+        ws_save_groups,
+        ws_paint,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -110,6 +115,7 @@ def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
                 "scene_categories": [scene.category for scene in device.scenes.values()],
                 "house": houses.house(entry.entry_id, device.light_count),
                 "favorites": houses.favorites(entry.entry_id),
+                "groups": houses.get(entry.entry_id, "groups", []),
             }
         )
     connection.send_result(msg["id"], result)
@@ -136,6 +142,7 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
                 "bulbs": _hex(device.bulb_colors()),
                 "brightness": device.brightness,
                 "scene": device.scene if device.power else None,
+                "mixed": device.mixed,
             },
         )
 
@@ -151,6 +158,8 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
         vol.Required("type"): "govee_eaves/preview",
         vol.Required("entry_id"): str,
         vol.Required("effect"): str,
+        # For an animation on part of the run.
+        vol.Optional("count"): vol.All(int, vol.Range(min=1, max=255)),
     }
 )
 @websocket_api.async_response
@@ -159,7 +168,7 @@ async def ws_preview(hass: HomeAssistant, connection, msg: dict[str, Any]) -> No
     the lights."""
     if (device := _device(hass, connection, msg)) is None:
         return
-    if (count := device.light_count) < 1:
+    if (count := msg.get("count") or device.light_count) < 1:
         connection.send_error(msg["id"], websocket_api.ERR_NOT_SUPPORTED, "No bulb count set")
         return
     if scene := device.scenes.get(msg["effect"]):
@@ -232,6 +241,10 @@ async def ws_save_favorites(hass: HomeAssistant, connection, msg: dict[str, Any]
 
 def _look_colors(device: GoveeEavesDevice, look: dict[str, Any]) -> list[str | None]:
     """A few colors to recognize a look by."""
+    if parts := look.get("parts"):
+        main = _look_colors(device, {**look, "parts": None})
+        extra = [c for part in parts for c in _look_colors(device, part)[:2]]
+        return list(dict.fromkeys(main[: 4 - min(2, len(extra))] + extra))[:4]
     if look["type"] == "off":
         return []
     if look["type"] == "color":
@@ -300,4 +313,48 @@ async def ws_save_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) ->
     if _device(hass, connection, msg) is None:
         return
     await hass.data[CALENDARS][msg["entry_id"]].async_save(msg["rules"])
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_groups",
+        vol.Required("entry_id"): str,
+        vol.Required("groups"): GROUPS_SCHEMA,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_groups(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    if _device(hass, connection, msg) is None:
+        return
+    await hass.data[HOUSES].async_save(msg["entry_id"], "groups", msg["groups"])
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/paint",
+        vol.Required("entry_id"): str,
+        vol.Required("bulbs"): vol.All(
+            [vol.All(int, vol.Range(min=1, max=255))], vol.Length(min=1, max=255)
+        ),
+        vol.Required("look"): LOOK_SCHEMA,
+    }
+)
+@websocket_api.async_response
+async def ws_paint(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Change some bulbs and leave the rest as it is."""
+    if (device := _device(hass, connection, msg)) is None:
+        return
+    entity_id = er.async_get(hass).async_get_entity_id(
+        LIGHT_DOMAIN, DOMAIN, f"{msg['entry_id']}_main"
+    )
+    if not connection.user.permissions.check_entity(entity_id or "", POLICY_CONTROL):
+        raise Unauthorized
+    try:
+        await device.async_paint(msg["bulbs"], msg["look"])
+    except (HomeAssistantError, ValueError) as err:
+        connection.send_error(msg["id"], websocket_api.ERR_HOME_ASSISTANT_ERROR, str(err))
+        return
     connection.send_result(msg["id"])

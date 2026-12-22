@@ -25,6 +25,7 @@ from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
 
+from . import mix
 from .device import GoveeEavesDevice
 from .house import Houses
 
@@ -67,6 +68,22 @@ def _complete_look(look: dict[str, Any]) -> dict[str, Any]:
     return look
 
 
+# Something else on part of the house.
+PART_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Required("part"): vol.All(str, vol.Length(max=80)),
+            vol.Required("type"): vol.In(("color", "effect", "off")),
+            vol.Optional("rgb", default=[255, 170, 80]): vol.All(
+                [vol.All(int, vol.Range(min=0, max=255))], vol.Length(min=3, max=3)
+            ),
+            vol.Optional("effect", default=""): vol.All(str, vol.Length(max=100)),
+        }
+    ),
+    _complete_look,
+)
+
+
 MOMENT_SCHEMA = vol.Schema(
     {
         vol.Required("type"): vol.In(("time", "sunset", "sunrise")),
@@ -86,6 +103,7 @@ LOOK_SCHEMA = vol.All(
             ),
             vol.Optional("effect", default=""): vol.All(str, vol.Length(max=100)),
             vol.Optional("brightness", default=100): vol.All(int, vol.Range(min=1, max=100)),
+            vol.Optional("parts"): vol.All([PART_SCHEMA], vol.Length(max=20)),
         }
     ),
     _complete_look,
@@ -151,6 +169,10 @@ class Slot:
         return json.dumps([self.rule["id"], self.day.isoformat(), self.rule["look"]])
 
 
+def is_off(look: dict[str, Any]) -> bool:
+    return look["type"] == "off" and not look.get("parts")
+
+
 Moment = Callable[[dict[str, Any], date], datetime | None]
 
 
@@ -213,7 +235,7 @@ def plan(rules: list[dict[str, Any]], first: date, last: date, moment: Moment) -
             continue
         rank, _, _, day = active[0]
         rule = ranked[rank]
-        if rule["look"]["type"] != "off" and day in themes and themes[day][0] < rank:
+        if not is_off(rule["look"]) and day in themes and themes[day][0] < rank:
             rule = themes[day][1]
         if slots and slots[-1].end == start and (slots[-1].rule, slots[-1].day) == (rule, day):
             slots[-1].end = end
@@ -322,11 +344,12 @@ class Calendar:
             and look["type"] == "effect"
             and look["effect"] in self._device.animations
             and self._device.effect_before_restart == look["effect"]
+            and not self._device.layers  # already done
         )
         if key != done or resume:
             try:
                 await self._async_show(look)
-            except HomeAssistantError as err:
+            except (HomeAssistantError, ValueError) as err:
                 if self._complained != key:
                     self._complained = key
                     name = current.rule["name"] if current else "off"
@@ -340,10 +363,20 @@ class Calendar:
             self._timer = async_track_point_in_utc_time(self.hass, self.async_refresh, wake)
 
     async def _async_show(self, look: dict[str, Any] | None) -> None:
-        if look is None or look["type"] == "off":
+        if look is None or is_off(look):
             await self._device.async_turn_off()
             return
-        if look["type"] == "color":
+        if look.get("parts") and look["effect"] not in self._device.scenes:
+            count = self._device.light_count
+            known = self._houses.parts(self._entry_id, count)
+            layers = [mix.layer(range(1, count + 1), look)]
+            for part in look["parts"]:
+                if part["part"] in known:  # it may have been removed since
+                    layers.append(mix.layer(known[part["part"]][1], part))
+            if look["type"] == "color":
+                self._device.rgb = tuple(look["rgb"])
+            await self._device.async_show_layers(layers)
+        elif look["type"] == "color":
             await self._device.async_set_solid(look["rgb"])
         else:
             await self._device.async_play(look["effect"])

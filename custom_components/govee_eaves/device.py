@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from . import effects, protocol
+from . import effects, mix, protocol
 from .const import COALESCE_DELAY, FOLLOW_SETTLE, SEND_GAP, STREAM_EXPIRES, STREAM_KEEPALIVE
 from .scenes import Scene
 
@@ -39,6 +39,7 @@ class GoveeEavesDevice:
         repeat: int,
     ) -> None:
         self.hass = hass
+        self.entry_id = ""
         self.host = host
         self.segment_count = segments
         self.light_count = lights
@@ -75,6 +76,14 @@ class GoveeEavesDevice:
         self._effect_task: asyncio.Task | None = None
         # What the main light showed when Home Assistant last stopped.
         self.effect_before_restart: str | None = None
+        self.on_before_restart = False
+        # Different looks on different bulbs (see mix.py), when that is what is showing.
+        self.layers: list[mix.Layer] = []
+        self.on_layers: Callable[[list[mix.Layer]], None] | None = None
+        # From before a restart, waiting for the followed light to say the lights are on.
+        self.layers_to_restore: list[mix.Layer] = []
+        self._layers_before_off: list[mix.Layer] = []
+        self._layers_before_stream: list[mix.Layer] = []
 
     # --- lifecycle ---------------------------------------------------------------------
 
@@ -148,14 +157,20 @@ class GoveeEavesDevice:
     # --- the whole run -------------------------------------------------------------------
 
     async def async_turn_on(self) -> None:
+        if not self.power and self._layers_before_off:
+            await self.async_show_layers(self._layers_before_off)
+            return
         self._mark_power(True)
         self._notify()
         await self._send([protocol.turn_message(True)])
 
     async def async_turn_off(self) -> None:
         self._drop_pending()
+        before = self.layers or self._layers_before_off
         if self.streaming:
             await self.async_stream_stop()
+        self._set_layers([])
+        self._layers_before_off = before
         self._mark_power(False)
         self._notify()
         await self._send([protocol.turn_message(False)])
@@ -185,11 +200,62 @@ class GoveeEavesDevice:
         if name in self.scenes:
             await self.async_play_scene(name)
             return
-        key = next((k for k, label in effects.LABELS.items() if label == name), None)
-        if key is None:
+        if name not in mix.KEYS:
             raise ServiceValidationError(f"These lights have no effect called {name!r}")
-        frames = effects.make_effect(key, self.check_stream())
-        await self.async_start_effect(key, frames, effects.DEFAULT_INTERVAL)
+        everything = range(1, self.check_stream() + 1)
+        await self.async_show_layers([mix.layer(everything, {"type": "effect", "effect": name})])
+
+    # --- different looks on different bulbs ------------------------------------------------
+
+    @property
+    def mixed(self) -> bool:
+        """Whether more than one look, or a look on only some bulbs, is showing."""
+        if not self.power or not self.layers:
+            return False
+        return len(self.layers) > 1 or len(self.layers[0]["bulbs"]) < self.light_count
+
+    @callback
+    def _set_layers(self, layers: list[mix.Layer]) -> None:
+        self._layers_before_off = []
+        self._layers_before_stream = []
+        waiting, self.layers_to_restore = self.layers_to_restore, []
+        if layers != self.layers or waiting:
+            self.layers = layers
+            if self.on_layers:
+                self.on_layers(layers)
+
+    async def async_show_layers(self, layers: Sequence[mix.Layer]) -> None:
+        count = self.check_stream()
+        layers = mix.tidy(layers, count)
+        steps = mix.frames(layers, count)
+        if mix.moves(layers):
+            whole = len(layers) == 1 and len(layers[0]["bulbs"]) == count
+            name = mix.KEYS[layers[0]["look"]["effect"]] if whole else "mix"
+            await self.async_start_effect(name, steps, effects.DEFAULT_INTERVAL)
+        elif segments := mix.as_segments(next(steps), self.segment_count):
+            await self.async_set_segments(segments, wait=True)
+        else:
+            await self.async_stream(next(steps), hold=True)
+        self._set_layers(layers)
+        self._notify()
+
+    async def async_paint(self, bulbs: Sequence[int], look: dict) -> None:
+        """Change only these bulbs. The rest keeps what it shows, animations included. A Govee
+        scene can't go on underneath, because the lights play it on the whole run."""
+        layers = list(self.layers) if self.power else []
+        if not layers and self.power and not self.scene:
+            under: dict[protocol.RGB, list[int]] = {}
+            for bulb, color in enumerate(self.bulb_colors(), start=1):
+                under.setdefault(color or self.rgb, []).append(bulb)
+            layers = [mix.layer(b, {"type": "color", "rgb": c}) for c, b in under.items()]
+        await self.async_show_layers([*layers, mix.layer(bulbs, look)])
+
+    async def async_stop_showing(self) -> None:
+        """Stop streaming, and go back to the mix that was showing before it, if any."""
+        before = self._layers_before_stream
+        await self.async_stream_stop()
+        if before:
+            await self.async_show_layers(before)
 
     async def async_play_scene(self, name: str) -> None:
         """The controller plays these by itself, so there is nothing to keep sending."""
@@ -198,6 +264,7 @@ class GoveeEavesDevice:
         self._drop_pending()
         if self.streaming:
             await self.async_stream_stop()
+        self._set_layers([])
         self._mark_power(True)
         self.scene = name
         self.segment_colors = dict.fromkeys(self.segment_colors)  # no longer known
@@ -228,10 +295,22 @@ class GoveeEavesDevice:
     ) -> None:
         """Take over a state the followed light got from the controller. ``rgb`` is
         only given when the color changed."""
+        if waiting := self.layers_to_restore:
+            self._set_layers([])
+            if on:
+                self._mark_power(True)
+                self.brightness = brightness or self.brightness
+                try:
+                    await self.async_show_layers(waiting)
+                except (HomeAssistantError, ValueError) as err:
+                    _LOGGER.warning("Could not show the last look again: %s", err)
+                return
         settled = self.hass.loop.time() - self._last_command > self.follow_settle
         if not on and self.power and self.streaming:
             # Switched off elsewhere: stop animating, without switching anything back on.
+            before = self.layers
             await self.async_stream_stop()
+            self._layers_before_off = before
         if on != self.power:
             self._mark_power(on)
         if on and brightness is not None:
@@ -240,6 +319,7 @@ class GoveeEavesDevice:
         # describe what's showing.
         if on and rgb and any(rgb) and settled and not self.streaming:
             self.scene = None
+            self._set_layers([])
             self.rgb = protocol.clamp_rgb(rgb)
             self.segment_colors = dict.fromkeys(self.segment_colors, self.rgb)
         self._notify()
@@ -268,6 +348,7 @@ class GoveeEavesDevice:
         if self.streaming:
             await self.async_stream_stop()
         self.scene = None
+        self._set_layers([])
         if turn_on:
             self._mark_power(True)
         for seg, rgb in colors.items():
@@ -326,6 +407,9 @@ class GoveeEavesDevice:
         frame = protocol.razer_frame(colors)
         self._cancel_keepalive()
         await self._async_cancel_effect()
+        before = self.layers or self._layers_before_stream
+        self._set_layers([])
+        self._layers_before_stream = before
         # Enter streaming mode every time, with a few copies since UDP can drop one. The
         # controller leaves the mode by itself when frames stop, or when an app takes over,
         # and then ignores frames. Nothing tells us that it did.
@@ -432,6 +516,7 @@ class GoveeEavesDevice:
         self.effect = None
 
     async def async_stream_stop(self) -> None:
+        self._set_layers([])
         self._cancel_keepalive()
         await self._async_cancel_effect()
         self._last_frame = None
