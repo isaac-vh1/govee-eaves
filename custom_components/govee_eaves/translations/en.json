@@ -1,9 +1,17 @@
 {
   "config": {
     "step": {
-      "user": {
+      "pick": {
+        "title": "Choose your Govee lights",
+        "description": "These lights were found on your network. If yours are missing, turn on LAN Control for them in the Govee Home app and start again.",
+        "data": {
+          "govee_id": "Lights",
+          "name": "Name"
+        }
+      },
+      "manual": {
         "title": "Govee lights on your network",
-        "description": "Turn on LAN Control for these lights in the Govee Home app first. Give the controller a fixed IP address in your router so it doesn't move.",
+        "description": "No new Govee lights were found automatically, or you chose to enter an address. Turn on LAN Control for these lights in the Govee Home app first.",
         "data": {
           "host": "IP address",
           "name": "Name",

@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from custom_components.govee_eaves import protocol
+from custom_components.govee_eaves import discovery, protocol
 
 pytest_plugins = ["pytest_homeassistant_custom_component"]
 
@@ -16,6 +16,18 @@ pytest_plugins = ["pytest_homeassistant_custom_component"]
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations):
     yield
+
+
+@pytest.fixture(autouse=True)
+def network(monkeypatch):
+    """What a network scan finds. Tests put FoundLights in here."""
+    found: list[discovery.FoundLight] = []
+
+    async def scan(hass):
+        return list(found)
+
+    monkeypatch.setattr(discovery, "async_scan", scan)
+    return found
 
 
 class FakeController(asyncio.DatagramProtocol):

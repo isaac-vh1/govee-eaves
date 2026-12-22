@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import datetime, timedelta
 from typing import Any
 
 import voluptuous as vol
@@ -14,12 +16,13 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import color as color_util
 
-from . import effects, protocol
+from . import discovery, effects, protocol
 from .const import (
+    ADDRESS_CHECK,
     ATTR_BLOCK,
     ATTR_BRIGHTNESS,
     ATTR_COLORS,
@@ -32,6 +35,7 @@ from .const import (
     ATTR_SPEED,
     ATTR_TURN_ON,
     CONF_FOLLOW,
+    CONF_GOVEE_ID,
     CONF_HIDE_FOLLOWED,
     CONF_LIGHTS,
     CONF_MODEL,
@@ -54,6 +58,8 @@ from .const import (
     SERVICE_STREAM_STOP,
 )
 from .device import GoveeEavesDevice
+
+_LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.LIGHT]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -91,9 +97,53 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
     )
     _remove_stale_segments(hass, entry, device.segment_count)
     await _follow_light(hass, entry, device)
-    entry.async_on_unload(entry.add_update_listener(_async_reload))
+    settings = _settings(entry)
+
+    async def reload_if_changed(hass: HomeAssistant, entry: ConfigEntry) -> None:
+        # A new address is already in use by then; reloading would stop an animation.
+        if _settings(entry) != settings:
+            await hass.config_entries.async_reload(entry.entry_id)
+
+    entry.async_on_unload(entry.add_update_listener(reload_if_changed))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    async def check_address(_now: datetime | None = None) -> None:
+        await async_update_address(hass, entry, device)
+
+    entry.async_create_background_task(hass, check_address(), "govee_eaves address check")
+    entry.async_on_unload(
+        async_track_time_interval(
+            hass, check_address, timedelta(seconds=ADDRESS_CHECK), cancel_on_shutdown=True
+        )
+    )
     return True
+
+
+def _settings(entry: ConfigEntry) -> dict[str, Any]:
+    """Everything that needs a reload when it changes."""
+    data = {k: v for k, v in entry.data.items() if k not in (CONF_HOST, CONF_GOVEE_ID)}
+    return {"title": entry.title, "data": data, "options": dict(entry.options)}
+
+
+async def async_update_address(
+    hass: HomeAssistant, entry: ConfigEntry, device: GoveeEavesDevice
+) -> None:
+    """Follow the controller to a new IP address. Lights that were set up by address get
+    their Govee ID filled in the first time they're seen there."""
+    found = await discovery.async_find_lights(hass)
+    host, govee_id = entry.data[CONF_HOST], entry.data.get(CONF_GOVEE_ID)
+    if govee_id:
+        match = next((light for light in found if light.device_id == govee_id), None)
+    else:
+        match = next((light for light in found if light.ip == host), None)
+    if match is None or (match.ip == host and govee_id):
+        return
+    if match.ip != host:
+        _LOGGER.info("%s moved from %s to %s", entry.title, host, match.ip)
+    device.host = match.ip
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_HOST: match.ip, CONF_GOVEE_ID: match.device_id}
+    )
 
 
 async def _follow_light(
@@ -154,10 +204,6 @@ def _remove_stale_segments(hass: HomeAssistant, entry: ConfigEntry, count: int) 
                 continue
             if seg > keep:
                 registry.async_remove(ent.entity_id)
-
-
-async def _async_reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -> bool:

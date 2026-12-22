@@ -1,7 +1,7 @@
 """One Govee light controller: sends segment and streaming commands over UDP.
 
-This integration only sends. It never listens on UDP port 4002, which is where Govee
-controllers send their replies, so it can run next to Home Assistant's built-in
+This only sends. It never listens on UDP port 4002, which is where Govee controllers send
+their replies (see discovery.py for the one exception), so it can run next to Home Assistant's built-in
 "Govee lights local" integration (which keeps handling on/off, color and state).
 """
 

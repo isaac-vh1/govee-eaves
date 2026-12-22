@@ -13,7 +13,7 @@ Built for the **H705F** (150 ft, sold at Costco as the "Elite"), and it also cov
 | One color per **bulb** (streaming mode) | Confirmed on a real H705E, all 72 bulbs |
 | Animated effects: chase, twinkle, color wipe, candy cane | Built on streaming mode |
 
-It runs **alongside** Home Assistant's built-in *Govee lights local* integration, which still handles on/off, whole-run color and state. This integration only sends packets and never listens on UDP port 4002, so the two don't fight over the port.
+It runs **alongside** Home Assistant's built-in *Govee lights local* integration, which still handles on/off, whole-run color and state. It doesn't touch UDP port 4002 while that integration is installed, so the two don't fight over the port.
 
 ## Install
 
@@ -26,12 +26,13 @@ It runs **alongside** Home Assistant's built-in *Govee lights local* integration
 ## Set up
 
 1. In the **Govee Home** app, open the lights' settings and switch on **LAN Control**.
-2. In your router, give the controller a **fixed IP address**.
-3. Home Assistant → *Settings → Devices & services → Add integration → Govee Eave Lights*.
-4. Enter the IP, pick the model, and accept the suggested segment and bulb counts.
-5. **Check the counts** (next section), then fix them under the integration's *Configure* if needed.
+2. Home Assistant → *Settings → Devices & services → Add integration → Govee Eave Lights*.
+3. Pick your lights from the list and accept the suggested segment and bulb counts.
+4. **Check the counts** (next section), then fix them under the integration's *Configure* if needed.
 
-> **Separate IoT network?** Home Assistant has to reach the lights on **UDP port 4003**. Allow that from Home Assistant to the lights. The lights don't need internet for this integration.
+If your lights aren't found, you can enter their IP address instead. When the address changes later, the integration finds the lights again by their Govee ID, usually within 10 minutes.
+
+> **Separate IoT network?** Lights there usually can't be found automatically, so enter the IP address and give the controller a fixed one in your router. Home Assistant has to reach the lights on **UDP port 4003**. Allow that from Home Assistant to the lights. The lights don't need internet for this integration.
 
 ## Check the counts
 

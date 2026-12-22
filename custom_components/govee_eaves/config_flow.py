@@ -13,10 +13,11 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
-from . import set_hidden
+from . import discovery, set_hidden
 from .const import (
     BUILTIN_DOMAIN,
     CONF_FOLLOW,
+    CONF_GOVEE_ID,
     CONF_HIDE_FOLLOWED,
     CONF_LIGHTS,
     CONF_MODEL,
@@ -31,6 +32,7 @@ from .const import (
 )
 from .protocol import MAX_SEGMENTS, MAX_STREAM_LIGHTS
 
+MANUAL = "manual"
 HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?)+$")
 
 
@@ -97,8 +99,56 @@ class GoveeEavesConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
+        self._found: dict[str, discovery.FoundLight] = {}
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entries = self._async_current_entries()
+        known = {e.data.get(CONF_GOVEE_ID) for e in entries} | {e.data[CONF_HOST] for e in entries}
+        self._found = {
+            light.device_id: light
+            for light in await discovery.async_find_lights(self.hass)
+            if light.device_id not in known and light.ip not in known
+        }
+        return await (self.async_step_pick() if self._found else self.async_step_manual())
+
+    async def async_step_pick(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Choose from the lights that were found."""
+        if user_input is not None:
+            if user_input[CONF_GOVEE_ID] == MANUAL:
+                return await self.async_step_manual()
+            light = self._found[user_input[CONF_GOVEE_ID]]
+            await self.async_set_unique_id(light.device_id)
+            self._abort_if_unique_id_configured()
+            self._data = {
+                CONF_NAME: user_input[CONF_NAME],
+                CONF_GOVEE_ID: light.device_id,
+                CONF_HOST: light.ip,
+                CONF_MODEL: light.sku if light.sku in MODELS else "OTHER",
+            }
+            return await self.async_step_counts()
+
+        # Supported models first, so the preselected one is most likely the eave lights.
+        lights = sorted(self._found.values(), key=lambda li: (li.sku not in MODELS, li.sku, li.ip))
+        options = [
+            selector.SelectOptionDict(value=li.device_id, label=f"{li.sku} ({li.ip})")
+            for li in lights
+        ]
+        options.append(selector.SelectOptionDict(value=MANUAL, label="Enter an IP address"))
+        return self.async_show_form(
+            step_id="pick",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_GOVEE_ID, default=lights[0].device_id
+                    ): selector.SelectSelector(selector.SelectSelectorConfig(options=options)),
+                    vol.Required(CONF_NAME, default="Eave lights"): str,
+                }
+            ),
+        )
+
+    async def async_step_manual(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             host = user_input[CONF_HOST].strip()
@@ -107,11 +157,12 @@ class GoveeEavesConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 await self.async_set_unique_id(host.lower())
                 self._abort_if_unique_id_configured()
+                self._async_abort_entries_match({CONF_HOST: host})
                 self._data = {**user_input, CONF_HOST: host}
                 return await self.async_step_counts()
 
         return self.async_show_form(
-            step_id="user",
+            step_id="manual",
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_HOST): str,
