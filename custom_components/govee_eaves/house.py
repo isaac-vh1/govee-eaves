@@ -32,7 +32,7 @@ HOUSE_SCHEMA = vol.Schema(
 
 
 class Houses:
-    """What the page saves for each set of lights: the house and the favorite effects."""
+    """What the page saves for each set of lights: the house, favorite effects and calendar."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         self._store: Store[dict[str, dict[str, Any]]] = Store(hass, 1, f"{DOMAIN}.houses")
@@ -47,6 +47,9 @@ class Houses:
             "pieces": [PIECE_SCHEMA({"type": "straight", "bulbs": lights})],
             "from_right": False,
         }
+
+    def get(self, entry_id: str, key: str, default: Any = None) -> Any:
+        return self._data.get(entry_id, {}).get(key, default)
 
     def favorites(self, entry_id: str) -> list[str]:
         return self._data.get(entry_id, {}).get("favorites", [])

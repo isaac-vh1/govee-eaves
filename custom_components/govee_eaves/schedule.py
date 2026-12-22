@@ -1,0 +1,333 @@
+"""The calendar: rules in order of priority, and the changes made to single days.
+
+A rule with hours switches the lights on (or off) between them. A rule without hours only
+changes the look while another rule has the lights on, such as a Christmas theme for all of
+December. Where rules overlap the first one in the list wins, and changes to a single day
+come before every rule.
+"""
+
+from __future__ import annotations
+
+import heapq
+import json
+import logging
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from typing import Any
+
+import voluptuous as vol
+from homeassistant.const import EVENT_CORE_CONFIG_UPDATE
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.helpers.sun import get_astral_event_date
+from homeassistant.util import dt as dt_util
+
+from .device import GoveeEavesDevice
+from .house import Houses
+
+_LOGGER = logging.getLogger(__name__)
+
+RETRY = timedelta(minutes=1)
+DAY = timedelta(days=1)
+
+
+# --- what a saved rule looks like ---------------------------------------------------------
+
+
+def _matching(pattern: str, message: str) -> Callable[[Any], str]:
+    def check(value: Any) -> str:
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise vol.Invalid(message)
+        return value
+
+    return check
+
+
+def _month_day(value: Any) -> str:
+    try:
+        date.fromisoformat(f"2024-{value}")  # a leap year, so 02-29 is allowed
+    except ValueError as err:
+        raise vol.Invalid("expected a month and day like 12-01") from err
+    return _matching(r"\d\d-\d\d", "expected a month and day like 12-01")(value)
+
+
+def _date(value: Any) -> str:
+    try:
+        return date.fromisoformat(value).isoformat()
+    except (TypeError, ValueError) as err:
+        raise vol.Invalid("expected a date like 2026-12-24") from err
+
+
+def _complete_look(look: dict[str, Any]) -> dict[str, Any]:
+    if look["type"] == "effect" and not look["effect"]:
+        raise vol.Invalid("pick an effect")
+    return look
+
+
+MOMENT_SCHEMA = vol.Schema(
+    {
+        vol.Required("type"): vol.In(("time", "sunset", "sunrise")),
+        vol.Optional("time", default="00:00"): _matching(
+            r"([01]\d|2[0-3]):[0-5]\d", "expected a time like 23:00"
+        ),
+        # Minutes after sunset or sunrise; negative is before.
+        vol.Optional("offset", default=0): vol.All(int, vol.Range(min=-240, max=240)),
+    }
+)
+LOOK_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Required("type"): vol.In(("color", "effect", "off")),
+            vol.Optional("rgb", default=[255, 170, 80]): vol.All(
+                [vol.All(int, vol.Range(min=0, max=255))], vol.Length(min=3, max=3)
+            ),
+            vol.Optional("effect", default=""): vol.All(str, vol.Length(max=100)),
+            vol.Optional("brightness", default=100): vol.All(int, vol.Range(min=1, max=100)),
+        }
+    ),
+    _complete_look,
+)
+RULE_SCHEMA = vol.Schema(
+    {
+        vol.Required("id"): vol.All(str, vol.Length(min=1, max=64)),
+        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=60)),
+        vol.Optional("enabled", default=True): bool,
+        # A change to one day. Days and season don't apply then.
+        vol.Optional("date", default=None): vol.Any(None, _date),
+        vol.Optional("days", default=lambda: list(range(7))): vol.All(  # Monday is 0
+            [vol.All(int, vol.Range(min=0, max=6))], vol.Length(min=1, max=7)
+        ),
+        # Every year between these dates, both included. It may run over New Year.
+        vol.Optional("season", default=None): vol.Any(
+            None, {vol.Required("from"): _month_day, vol.Required("to"): _month_day}
+        ),
+        vol.Optional("hours", default=None): vol.Any(
+            None, {vol.Required("start"): MOMENT_SCHEMA, vol.Required("end"): MOMENT_SCHEMA}
+        ),
+        vol.Required("look"): LOOK_SCHEMA,
+    }
+)
+
+
+def _different_ids(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len({rule["id"] for rule in rules}) != len(rules):
+        raise vol.Invalid("two rules have the same id")
+    return rules
+
+
+RULES_SCHEMA = vol.All([RULE_SCHEMA], vol.Length(max=300), _different_ids)
+
+
+# --- working out what shows when ------------------------------------------------------------
+
+
+@dataclass
+class Slot:
+    """A stretch of time in which one rule decides."""
+
+    start: datetime
+    end: datetime
+    day: date  # the day it belongs to, also after midnight
+    rule: dict[str, Any]
+
+    @property
+    def key(self) -> str:
+        """Changes when the lights have to change."""
+        return json.dumps([self.rule["id"], self.day.isoformat(), self.rule["look"]])
+
+
+Moment = Callable[[dict[str, Any], date], datetime | None]
+
+
+def applies(rule: dict[str, Any], day: date) -> bool:
+    if rule["date"]:
+        return rule["date"] == day.isoformat()
+    if day.weekday() not in rule["days"]:
+        return False
+    if not (season := rule["season"]):
+        return True
+    first, last, today = season["from"], season["to"], f"{day:%m-%d}"
+    if first <= last:
+        return first <= today <= last
+    return today >= first or today <= last
+
+
+def _window(rule: dict[str, Any], day: date, moment: Moment) -> tuple[datetime, datetime] | None:
+    if (start := moment(rule["hours"]["start"], day)) is None:
+        return None
+    for later in range(3):  # an end before the start is on the next day
+        end = moment(rule["hours"]["end"], day + later * DAY)
+        if end is not None and end > start:
+            return start, end
+    return None
+
+
+def plan(rules: list[dict[str, Any]], first: date, last: date, moment: Moment) -> list[Slot]:
+    """What the calendar shows for windows that start on these days, in order of time."""
+    ranked = sorted((r for r in rules if r["enabled"]), key=lambda r: r["date"] is None)
+    themes: dict[date, tuple[int, dict[str, Any]]] = {}
+    windows = []
+    for offset in range((last - first).days + 1):
+        day = first + offset * DAY
+        for rank, rule in enumerate(ranked):
+            if not applies(rule, day):
+                continue
+            if rule["hours"] is None:
+                themes.setdefault(day, (rank, rule))
+            elif window := _window(rule, day, moment):
+                windows.append((*window, rank, day))
+    windows.sort()
+    times = sorted({t for window in windows for t in window[:2]})
+    slots: list[Slot] = []
+    active: list[tuple[int, int, datetime, date]] = []  # first the rule that wins
+    waiting = iter(windows)
+    upcoming = next(waiting, None)
+    for start, end in zip(times, times[1:], strict=False):
+        while upcoming and upcoming[0] <= start:
+            _, window_end, rank, day = upcoming
+            heapq.heappush(active, (rank, -day.toordinal(), window_end, day))
+            upcoming = next(waiting, None)
+        while active and active[0][2] <= start:
+            heapq.heappop(active)
+        if not active:
+            continue
+        rank, _, _, day = active[0]
+        rule = ranked[rank]
+        if rule["look"]["type"] != "off" and day in themes and themes[day][0] < rank:
+            rule = themes[day][1]
+        if slots and slots[-1].end == start and (slots[-1].rule, slots[-1].day) == (rule, day):
+            slots[-1].end = end
+        else:
+            slots.append(Slot(start, end, day, rule))
+    return slots
+
+
+def local_moment(hass: HomeAssistant) -> Moment:
+    """Clock times and sun times for this home, as UTC so they compare correctly."""
+    zone = dt_util.get_default_time_zone()
+    sun: dict[tuple[str, date], datetime | None] = {}
+
+    def moment(value: dict[str, Any], day: date) -> datetime | None:
+        if value["type"] == "time":
+            clock = time.fromisoformat(value["time"])
+            return dt_util.as_utc(datetime.combine(day, clock, tzinfo=zone))
+        key = (value["type"], day)
+        if key not in sun:
+            sun[key] = get_astral_event_date(hass, *key)
+        if (event := sun[key]) is None:
+            return None  # the sun doesn't set or rise that day
+        return event.replace(second=0, microsecond=0) + timedelta(minutes=value["offset"])
+
+    return moment
+
+
+# --- running it -----------------------------------------------------------------------------
+
+
+class Calendar:
+    """Changes the lights when the calendar does, and leaves them alone in between. So a
+    color picked by hand, or set by an automation, stays until the next calendar change."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry_id: str, device: GoveeEavesDevice, houses: Houses
+    ) -> None:
+        self.hass = hass
+        self._entry_id = entry_id
+        self._device = device
+        self._houses = houses
+        self._timer: CALLBACK_TYPE | None = None
+        self._stop_listening: CALLBACK_TYPE | None = None
+        self._stopped = False
+        self._complained: str | None = None
+
+    @property
+    def rules(self) -> list[dict[str, Any]]:
+        return self._houses.get(self._entry_id, "rules", [])
+
+    async def async_start(self) -> None:
+        async def moved(_event: Event) -> None:  # another time zone or location
+            await self.async_refresh()
+
+        self._stop_listening = self.hass.bus.async_listen(EVENT_CORE_CONFIG_UPDATE, moved)
+        await self.async_refresh(starting=True)
+
+    @callback
+    def async_stop(self) -> None:
+        self._stopped = True
+        self._cancel_timer()
+        if self._stop_listening:
+            self._stop_listening()
+            self._stop_listening = None
+
+    def _cancel_timer(self) -> None:
+        if self._timer:
+            self._timer()
+            self._timer = None
+
+    async def async_save(self, rules: list[dict[str, Any]]) -> None:
+        """Save, dropping single-day changes that are over, and use them right away."""
+        oldest = (dt_util.now().date() - 3 * DAY).isoformat()
+        kept = [r for r in rules if not r["date"] or r["date"] >= oldest]
+        await self._houses.async_save(self._entry_id, "rules", kept)
+        await self.async_refresh()
+
+    def plan(self, first: date, last: date) -> list[Slot]:
+        return plan(self.rules, first, last, local_moment(self.hass))
+
+    def now_and_next(self) -> tuple[Slot | None, Slot | None]:
+        now, today = dt_util.utcnow(), dt_util.now().date()
+        slots = [s for s in self.plan(today - 2 * DAY, today + 8 * DAY) if s.end > now]
+        current = slots.pop(0) if slots and slots[0].start <= now else None
+        return current, slots[0] if slots else None
+
+    async def async_refresh(self, _now: datetime | None = None, *, starting: bool = False) -> None:
+        if self._stopped:
+            return
+        self._cancel_timer()
+        current, following = self.now_and_next()
+        # Look again at least once a day.
+        wake = min(
+            [dt_util.utcnow() + DAY]
+            + ([current.end] if current else [])
+            + ([following.start] if following else [])
+        )
+        key = current.key if current else None
+        done = self._houses.get(self._entry_id, "calendar_done")
+        look = current.rule["look"] if current else None
+        # Animations are sent from here, so one that was still playing has to be started again.
+        resume = (
+            starting
+            and key == done
+            and look is not None
+            and look["type"] == "effect"
+            and look["effect"] in self._device.animations
+            and self._device.effect_before_restart == look["effect"]
+        )
+        if key != done or resume:
+            try:
+                await self._async_show(look)
+            except HomeAssistantError as err:
+                if self._complained != key:
+                    self._complained = key
+                    name = current.rule["name"] if current else "off"
+                    _LOGGER.warning("The calendar could not show %s, retrying: %s", name, err)
+                wake = min(wake, dt_util.utcnow() + RETRY)
+            else:
+                self._complained = None
+                await self._houses.async_save(self._entry_id, "calendar_done", key)
+        if not self._stopped:
+            self._cancel_timer()  # a save may have come in meanwhile
+            self._timer = async_track_point_in_utc_time(self.hass, self.async_refresh, wake)
+
+    async def _async_show(self, look: dict[str, Any] | None) -> None:
+        if look is None or look["type"] == "off":
+            await self._device.async_turn_off()
+            return
+        if look["type"] == "color":
+            await self._device.async_set_solid(look["rgb"])
+        else:
+            await self._device.async_play(look["effect"])
+        await self._device.async_set_brightness(round(look["brightness"] * 255 / 100))

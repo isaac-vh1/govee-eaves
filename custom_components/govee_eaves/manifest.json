@@ -19,5 +19,5 @@
   "iot_class": "assumed_state",
   "issue_tracker": "https://github.com/isaac-vh1/govee-eaves/issues",
   "requirements": [],
-  "version": "0.5.1"
+  "version": "0.5.2"
 }

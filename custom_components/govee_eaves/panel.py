@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,15 +17,19 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.loader import async_get_integration
+from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
 
-from . import effects
+from . import effects, scene_view
 from .const import DOMAIN
+from .device import GoveeEavesDevice
 from .house import HOUSE_SCHEMA, UNLIT, Houses
+from .schedule import RULES_SCHEMA, Calendar, Slot
 
 PANEL_URL = "govee-eaves"
 STATIC_URL = "/govee_eaves_static"
 HOUSES: HassKey[Houses] = HassKey(f"{DOMAIN}_houses")
+CALENDARS: HassKey[dict[str, Calendar]] = HassKey(f"{DOMAIN}_calendars")
 
 
 def signal(entry_id: str) -> str:
@@ -35,6 +41,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
     """Once per start: serve the files and answer the page's requests."""
     houses = hass.data[HOUSES] = Houses(hass)
     await houses.async_load()
+    hass.data[CALENDARS] = {}
     await hass.http.async_register_static_paths(
         [StaticPathConfig(STATIC_URL, str(Path(__file__).parent / "www"), True)]
     )
@@ -42,16 +49,27 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
     # The version in the address makes browsers fetch the new file after an update.
     url = f"{STATIC_URL}/govee-eaves.js?v={integration.version}"
     frontend.add_extra_js_url(hass, url)  # makes the card available on every dashboard
+    # Home Assistant's page can come from the browser's cache once after an update and load
+    # the old file too. A name per version keeps that from taking the new page's place.
+    element = f"govee-eaves-panel-{re.sub(r'[^a-z0-9]+', '-', str(integration.version).lower())}"
     await panel_custom.async_register_panel(
         hass,
         frontend_url_path=PANEL_URL,
-        webcomponent_name="govee-eaves-panel",
+        webcomponent_name=element,
         module_url=url,
         sidebar_title="Eave lights",
         sidebar_icon="mdi:home-lightbulb",
         require_admin=False,
     )
-    for command in (ws_list, ws_subscribe, ws_preview, ws_save_house, ws_save_favorites):
+    for command in (
+        ws_list,
+        ws_subscribe,
+        ws_preview,
+        ws_save_house,
+        ws_save_favorites,
+        ws_calendar,
+        ws_save_rules,
+    ):
         websocket_api.async_register_command(hass, command)
 
 
@@ -75,18 +93,21 @@ def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     result = []
     for entry in hass.config_entries.async_loaded_entries(DOMAIN):
         device = entry.runtime_data
-        registered = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+        devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
         result.append(
             {
                 "entry_id": entry.entry_id,
                 "name": entry.title,
-                "device_id": registered.id if registered else None,
+                "device_id": devices[0].id if devices else None,
                 "entity_id": er.async_get(hass).async_get_entity_id(
                     LIGHT_DOMAIN, DOMAIN, f"{entry.entry_id}_main"
                 ),
                 "lights": device.light_count,
-                "animations": list(effects.LABELS.values()) if device.light_count else [],
+                "animations": device.animations,
+                # Browsers can run the previous version's card once after an update, so
+                # only add to this answer.
                 "scenes": list(device.scenes),
+                "scene_categories": [scene.category for scene in device.scenes.values()],
                 "house": houses.house(entry.entry_id, device.light_count),
                 "favorites": houses.favorites(entry.entry_id),
             }
@@ -129,18 +150,33 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     {
         vol.Required("type"): "govee_eaves/preview",
         vol.Required("entry_id"): str,
-        vol.Required("effect"): vol.In(list(effects.LABELS.values())),
+        vol.Required("effect"): str,
     }
 )
-@callback
-def ws_preview(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
-    """The frames an animation would send, without touching the lights."""
+@websocket_api.async_response
+async def ws_preview(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """The frames of an animation, or a scene as far as it can be drawn, without touching
+    the lights."""
     if (device := _device(hass, connection, msg)) is None:
         return
     if (count := device.light_count) < 1:
         connection.send_error(msg["id"], websocket_api.ERR_NOT_SUPPORTED, "No bulb count set")
         return
-    key = next(k for k, label in effects.LABELS.items() if label == msg["effect"])
+    if scene := device.scenes.get(msg["effect"]):
+        drawn = await hass.async_add_executor_job(scene_view.scene_frames, scene, count)
+        connection.send_result(
+            msg["id"],
+            {
+                "interval": scene_view.INTERVAL,
+                "frames": drawn and [_hex(frame) for frame in drawn],
+                "approximate": True,
+            },
+        )
+        return
+    key = next((k for k, label in effects.LABELS.items() if label == msg["effect"]), None)
+    if key is None:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Unknown effect")
+        return
     steps = effects.preview_steps(
         key, count, len(effects.DEFAULT_COLORS[key]), effects.DEFAULT_BLOCK[key]
     )
@@ -191,4 +227,77 @@ async def ws_save_favorites(hass: HomeAssistant, connection, msg: dict[str, Any]
     if _device(hass, connection, msg) is None:
         return
     await hass.data[HOUSES].async_save(msg["entry_id"], "favorites", msg["favorites"])
+    connection.send_result(msg["id"])
+
+
+def _look_colors(device: GoveeEavesDevice, look: dict[str, Any]) -> list[str | None]:
+    """A few colors to recognize a look by."""
+    if look["type"] == "off":
+        return []
+    if look["type"] == "color":
+        return _hex([look["rgb"]])
+    if scene := device.scenes.get(look["effect"]):
+        return _hex(scene_view.scene_colors(scene))
+    key = next((k for k, label in effects.LABELS.items() if label == look["effect"]), None)
+    return _hex(effects.DEFAULT_COLORS[key]) if key else []
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/calendar",
+        vol.Required("entry_id"): str,
+        vol.Required("start"): vol.All(str, vol.Coerce(date.fromisoformat)),
+        vol.Optional("days", default=42): vol.All(int, vol.Range(min=1, max=62)),
+    }
+)
+@callback
+def ws_calendar(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """The rules, and what they come down to on each day."""
+    if (device := _device(hass, connection, msg)) is None:
+        return
+    calendar = hass.data[CALENDARS][msg["entry_id"]]
+
+    def describe(slot: Slot | None) -> dict[str, Any] | None:
+        return slot and {
+            "id": slot.rule["id"],
+            "name": slot.rule["name"],
+            "look": slot.rule["look"],
+            "colors": _look_colors(device, slot.rule["look"]),
+            "day": slot.day.isoformat(),
+            "start": slot.start.isoformat(),
+            "end": slot.end.isoformat(),
+        }
+
+    first = msg["start"]
+    now, following = calendar.now_and_next()
+    connection.send_result(
+        msg["id"],
+        {
+            "today": dt_util.now().date().isoformat(),
+            "rules": [
+                {**rule, "colors": _look_colors(device, rule["look"])} for rule in calendar.rules
+            ],
+            "slots": [
+                describe(slot)
+                for slot in calendar.plan(first, first + timedelta(days=msg["days"] - 1))
+            ],
+            "now": describe(now),
+            "next": describe(following),
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_rules",
+        vol.Required("entry_id"): str,
+        vol.Required("rules"): RULES_SCHEMA,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    if _device(hass, connection, msg) is None:
+        return
+    await hass.data[CALENDARS][msg["entry_id"]].async_save(msg["rules"])
     connection.send_result(msg["id"])

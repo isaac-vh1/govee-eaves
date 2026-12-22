@@ -113,7 +113,7 @@
         },
         "colors": {
           "name": "Colors",
-          "description": "Colors in order, each as a name, #rrggbb or [r, g, b]."
+          "description": "Colors in order, one per box: a name such as red, or #rrggbb."
         },
         "block": {
           "name": "Segments per color",
@@ -161,7 +161,7 @@
         },
         "hold": {
           "name": "Hold",
-          "description": "Keep resending the picture so it stays until Stop streaming."
+          "description": "Keep resending the picture so it stays until Stop streaming. Without this, the lights go back to what they showed before after about a minute."
         }
       }
     },
@@ -175,7 +175,7 @@
         },
         "colors": {
           "name": "Colors",
-          "description": "Colors in order."
+          "description": "Colors in order, one per box: a name such as red, or #rrggbb."
         },
         "block": {
           "name": "Bulbs per color",
@@ -187,7 +187,7 @@
         },
         "hold": {
           "name": "Hold",
-          "description": "Keep resending the picture so it stays until Stop streaming."
+          "description": "Keep resending the picture so it stays until Stop streaming. Without this, the lights go back to what they showed before after about a minute."
         }
       }
     },

@@ -53,8 +53,20 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 
 **Eave lights** in the sidebar shows your house with every bulb as it is now.
 
-- **Lights:** on/off, brightness, colors, animations and Govee scenes. Pick an animation to preview it on your house before turning it on. Star your favorites. Govee scenes can't be previewed.
-- **My house** (administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. *Show pieces on my lights* colors each piece on the real lights, so you can match the bulb counts.
+- **Lights:** on/off, brightness, a color wheel, animations and Govee scenes. Pick an animation or scene to see it on your house before turning it on. Star your favorites. Govee scenes are grouped by the app's categories. Their colors on screen come from Govee's data, but the movement is an estimate.
+- **Calendar:** see and change what the lights do on every day (next section).
+- **Settings** (the gear, administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. *Show on my lights* colors each piece on the real lights, so you can match the bulb counts.
+
+### The calendar
+
+Add **rules**, such as *every day from sunset to 11 PM, warm white*. A rule has:
+- **What to show:** one color, an animation or scene, or off, with its own brightness.
+- **Days:** days of the week, all year or between two dates.
+- **Hours:** between two times, sunset or sunrise. Or *whenever the lights are scheduled on*: the rule then only changes the look, like a Christmas theme for all of December.
+
+Where rules overlap, the higher one in the list wins. Pick a day and *Change this day* to do something else on just that day. That comes before every rule. The month shows the result.
+
+The lights change only when the calendar does. A color or scene picked by hand, or set by an automation, stays until the calendar's next change. At the end of a rule's hours the lights go off. Administrators can change the calendar; everyone can see it.
 
 **Dashboard card:** edit a dashboard, choose *Add card* and pick *Eave lights*. It shows your house, on/off, brightness and your favorites. With more than one set of lights, choose one with `entity`:
 ```yaml
@@ -106,6 +118,8 @@ data:
   device_id: <your device>
   colors: [red, white]
 ```
+Home Assistant keeps resending the picture. With `hold: false` it doesn't, and the lights go back to what they showed before after about a minute.
+
 Run `govee_eaves.stream_stop` to go back to normal. Setting any segment also ends streaming.
 
 **Animated effects:** `chase`, `twinkle`, `color_wipe` and `candy_cane` (a scrolling stripe).

@@ -31,15 +31,20 @@ MAX_AGE = 30 * 24 * 3600  # look for new seasonal scenes about once a month
 class Scene:
     code: int
     param: bytes
+    category: str = ""
 
 
 def parse_library(payload: Any, reserved: Collection[str] = ()) -> dict[str, Scene]:
-    """Govee's scene list -> {name: Scene}, sorted by name. Broken entries are skipped.
+    """Govee's scene list -> {name: Scene}, in the app's order. Broken entries are skipped.
     Repeated names, and ``reserved`` ones, get a number."""
     scenes: dict[str, Scene] = {}
     try:
-        items = [item for cat in payload["data"]["categories"] for item in cat["scenes"]]
-        for item in items:
+        items = [
+            (" ".join(str(cat.get("categoryName") or "").split()), item)
+            for cat in payload["data"]["categories"]
+            for item in cat["scenes"]
+        ]
+        for category, item in items:
             base = " ".join(str(item["sceneName"]).split())  # some use odd spaces
             variants = item.get("lightEffects") or []
             for effect in variants:
@@ -55,10 +60,10 @@ def parse_library(payload: Any, reserved: Collection[str] = ()) -> dict[str, Sce
                 unique, n = name, 2
                 while unique in scenes or unique in reserved:
                     unique, n = f"{name} ({n})", n + 1
-                scenes[unique] = Scene(code, param)
+                scenes[unique] = Scene(code, param, category)
     except (KeyError, TypeError, AttributeError) as err:
         raise ValueError("unexpected scene list format") from err
-    return dict(sorted(scenes.items(), key=lambda item: item[0].lower()))
+    return scenes
 
 
 def _store(hass: HomeAssistant, sku: str) -> Store[dict[str, Any]]:
@@ -70,10 +75,12 @@ async def async_saved_scenes(hass: HomeAssistant, sku: str) -> tuple[dict[str, S
     if not (saved := await _store(hass, sku).async_load()):
         return {}, True
     scenes = {
-        name: Scene(code, base64.b64decode(param))
-        for name, (code, param) in saved["scenes"].items()
+        name: Scene(code, base64.b64decode(param), *category)
+        for name, (code, param, *category) in saved["scenes"].items()
     }
-    return scenes, time.time() - saved["fetched"] > MAX_AGE
+    # Lists saved before 0.5.2 have no categories.
+    outdated = not any(scene.category for scene in scenes.values())
+    return scenes, outdated or time.time() - saved["fetched"] > MAX_AGE
 
 
 async def async_download_scenes(
@@ -95,7 +102,7 @@ async def async_download_scenes(
             {
                 "fetched": time.time(),
                 "scenes": {
-                    name: [scene.code, base64.b64encode(scene.param).decode()]
+                    name: [scene.code, base64.b64encode(scene.param).decode(), scene.category]
                     for name, scene in scenes.items()
                 },
             }

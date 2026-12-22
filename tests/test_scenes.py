@@ -82,3 +82,16 @@ async def test_list_is_downloaded_once(hass: HomeAssistant, controller, library)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert library.call_count == 0
     assert hass.states.get(MAIN).attributes["effect_list"][5:] == SCENES
+
+
+async def test_list_saved_without_categories_is_replaced(
+    hass: HomeAssistant, controller, library, hass_storage
+) -> None:
+    hass_storage["govee_eaves.scenes.h705e"] = {
+        "version": 1, "key": "govee_eaves.scenes.h705e",
+        "data": {"fetched": 9e9, "scenes": {"Rainbow": [22, ""]}},
+    }
+    saved, outdated = await scenes.async_saved_scenes(hass, "H705E")
+    assert (saved, outdated) == ({"Rainbow": scenes.Scene(22, b"")}, True)
+    entry = await setup(hass)
+    assert entry.runtime_data.scenes["Rainbow"].category == "Life"

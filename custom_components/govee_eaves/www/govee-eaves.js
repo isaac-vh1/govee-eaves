@@ -46,6 +46,79 @@ function svg(tag, attrs = {}) {
 
 const rgb = (hex) => [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
 
+/** Hue 0-360 and saturation 0-100 at full brightness -> [r, g, b]. */
+function fromHs(hue, sat) {
+  return [5, 3, 1].map((n) => {
+    const k = (n + hue / 60) % 6;
+    return Math.round(255 * (1 - (sat / 100) * Math.max(0, Math.min(k, 4 - k, 1))));
+  });
+}
+
+/** A round color picker: hue around the circle, white in the middle. */
+class ColorWheel {
+  constructor(onpick) {
+    this.onpick = onpick;
+    this.dot = el("span", { class: "dot-mark" });
+    this.root = el("div", {
+      class: "wheel", tabindex: 0, role: "application",
+      "aria-label": "Color wheel. Left and right change the color, up and down make it stronger or whiter.",
+      onpointerdown: (ev) => {
+        this.root.setPointerCapture(ev.pointerId);
+        this.dragging = true;
+        this.point(ev);
+      },
+      onpointermove: (ev) => { if (this.dragging) this.point(ev); },
+      onpointerup: () => this.release(),
+      onpointercancel: () => this.release(),
+      onkeydown: (ev) => {
+        const step = { ArrowRight: [6, 0], ArrowLeft: [-6, 0], ArrowUp: [0, 5], ArrowDown: [0, -5] }[ev.key];
+        if (!step) return;
+        ev.preventDefault();
+        this.set((this.hue + step[0] + 360) % 360, Math.min(100, Math.max(0, this.sat + step[1])));
+        this.changed();
+      },
+    }, this.dot);
+    this.set(30, 100);
+  }
+
+  set(hue, sat) {
+    this.hue = hue;
+    this.sat = sat;
+    const angle = (hue * Math.PI) / 180;
+    this.dot.style.left = `${50 + (sat / 2) * Math.cos(angle)}%`;
+    this.dot.style.top = `${50 + (sat / 2) * Math.sin(angle)}%`;
+    this.dot.style.background = `rgb(${fromHs(hue, sat)})`;
+  }
+
+  point(ev) {
+    const box = this.root.getBoundingClientRect();
+    const x = ev.clientX - box.left - box.width / 2;
+    const y = ev.clientY - box.top - box.height / 2;
+    const hue = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+    this.set(hue, Math.min(100, (Math.hypot(x, y) / (box.width / 2)) * 100));
+    this.changed();
+  }
+
+  release() { this.dragging = false; }
+
+  /** Send the newest color a few times a second while dragging, and always the last one. */
+  async changed() {
+    this.waiting = true;
+    if (this.sending) return;
+    this.sending = true;
+    while (this.waiting) {
+      this.waiting = false;
+      await Promise.all([this.onpick(fromHs(this.hue, this.sat)), new Promise((r) => setTimeout(r, 250))]);
+    }
+    this.sending = false;
+  }
+
+  /** Follow the lights, except while a color is being picked. */
+  follow(hs) {
+    if (hs && !this.dragging && !this.sending) this.set(hs[0], hs[1]);
+  }
+}
+
 /** Walk along the pieces and place every bulb. One unit is the gap between two bulbs. */
 function layout(house) {
   let x = 0;
@@ -169,6 +242,73 @@ class HouseView {
   }
 }
 
+/** Plays an animation or scene on a house view. The frames come from Home Assistant. */
+class Player {
+  constructor(view, ask) {
+    this.view = view;
+    this.ask = ask;
+    this.cache = new Map();
+  }
+
+  /** Resolves to true once it plays, or false when its colors aren't known. */
+  async play(name, brightness = 255) {
+    this.brightness = brightness;
+    if (this.name === name) return this.playing;
+    this.stop();
+    this.name = name;
+    this.playing = this.start(name);
+    return this.playing;
+  }
+
+  async start(name) {
+    if (!this.cache.has(name)) {
+      const answer = await this.ask("preview", { effect: name }).catch(() => ({}));
+      this.cache.set(name, answer);
+      if (this.cache.size > 8) this.cache.delete(this.cache.keys().next().value);
+    }
+    if (this.name !== name) return false;
+    const { frames, interval } = this.cache.get(name) ?? {};
+    if (!frames) return false;
+    let step = 0;
+    const draw = () => this.view.setColors(frames[step++ % frames.length], this.brightness);
+    draw();
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      this.timer = setInterval(draw, interval * 1000);
+    }
+    return true;
+  }
+
+  stop() {
+    clearInterval(this.timer);
+    this.name = this.playing = null;
+  }
+}
+
+const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const isoDay = (date) => date.toISOString().slice(0, 10);
+const addDays = (iso, days) => isoDay(new Date(Date.parse(iso) + days * 86400000));
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+
+/** [r, g, b] -> [hue, saturation] for the wheel. */
+function toHs([r, g, b]) {
+  const max = Math.max(r, g, b);
+  const d = max - Math.min(r, g, b);
+  if (!d) return [0, 0];
+  const h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [(h * 60 + 360) % 360, (d / max) * 100];
+}
+
+/** A small sample of a look: its colors side by side, or a ring for off. */
+function sample(colors) {
+  const known = colors.filter(Boolean);
+  const stops = known.map((c, i) => `#${c} ${(i * 100) / known.length}% ${((i + 1) * 100) / known.length}%`);
+  return el("span", {
+    class: "sample", "aria-hidden": "true",
+    style: known.length ? `background:linear-gradient(90deg, ${stops.join(", ")})` : "",
+  });
+}
+
 const STYLES = `
   :host { display: block; color: var(--primary-text-color); font-family: var(--ha-font-family-body, Roboto, sans-serif); -webkit-font-smoothing: antialiased; }
   * { box-sizing: border-box; }
@@ -236,6 +376,13 @@ class EavesBase extends HTMLElement {
       this.problem = err.message;
     }
     const wanted = this.light?.entry_id;
+    for (const light of this.lights) {
+      light.categories = new Map(); // in the Govee app's order
+      light.scenes.forEach((name, i) => {
+        const key = light.scene_categories[i] || "Other";
+        light.categories.set(key, [...(light.categories.get(key) ?? []), name]);
+      });
+    }
     this.light = this.lights.find((l) => l.entry_id === wanted) ?? this.choose(this.lights);
     this.build();
     await this.subscribe();
@@ -247,7 +394,28 @@ class EavesBase extends HTMLElement {
     return this._hass.connection.sendMessagePromise({ type: `govee_eaves/${type}`, ...data });
   }
 
+  /** The house picture, with a player for whatever moves on it. */
+  makeView(label) {
+    this.player?.stop();
+    this.view = new HouseView(label);
+    const light = this.light;
+    this.player = new Player(this.view, (type, data) => this.ask(type, { entry_id: light.entry_id, ...data }));
+  }
+
+  /** Show what the lights do now. A Govee scene runs on the lights by itself, so its picture
+   *  is worked out here. */
+  async drawLive() {
+    const { bulbs, brightness, scene } = this.live;
+    if (scene) {
+      if (await this.player.play(scene, brightness) || this.live.scene !== scene) return;
+    } else {
+      this.player.stop();
+    }
+    this.view.setColors(bulbs, brightness);
+  }
+
   unsubscribe() {
+    this.player?.stop();
     this.stop?.then((stop) => stop()).catch(() => {});
     this.stop = null;
   }
@@ -333,6 +501,8 @@ class EavesPanel extends EavesBase {
   disconnectedCallback() {
     super.disconnectedCallback();
     this.endPreview();
+    this.stopShowing();
+    clearTimeout(this.calendarTimer);
   }
 
   say(text) {
@@ -353,8 +523,10 @@ class EavesPanel extends EavesBase {
       ? el("select", {
         "aria-label": "Lights",
         onchange: (ev) => {
+          this.stopShowing();
           this.light = this.lights[ev.target.selectedIndex];
           this.changed = false;
+          this.plan = null;
           this.build();
           this.subscribe();
         },
@@ -363,12 +535,16 @@ class EavesPanel extends EavesBase {
     this.toast = el("div", { class: "toast", role: "status", hidden: true });
     this.main = el("main");
     const tabs = el("nav", { role: "tablist" });
-    if (this.light && this._hass.user?.is_admin) {
-      for (const [id, label] of [["home", "Lights"], ["house", "My house"]]) {
+    const admin = this._hass.user?.is_admin;
+    const tabList = [["home", "Lights"], ["calendar", "Calendar"], ...(admin ? [["settings", "⚙"]] : [])];
+    if (this.light) {
+      for (const [id, label] of tabList) {
         tabs.append(el("button", {
           role: "tab", "aria-selected": String(this.tab === id),
+          ...(id === "settings" ? { "aria-label": "Settings", title: "Settings", class: "gear" } : {}),
           onclick: () => {
             if (id === this.tab) return;
+            this.stopShowing();
             this.tab = id;
             this.build();
           },
@@ -387,8 +563,10 @@ class EavesPanel extends EavesBase {
         : "No lights are set up yet. Add Govee Eave Lights under Settings → Devices & services."));
     } else if (!this.light.lights) {
       this.main.append(el("p", {}, "Set the number of lights (bulbs) under Settings → Devices & services → Govee Eave Lights → Configure, so they can be shown here."));
-    } else if (this.tab === "house" && this._hass.user?.is_admin) {
+    } else if (this.tab === "settings" && admin) {
       this.buildHouse();
+    } else if (this.tab === "calendar") {
+      this.buildCalendar();
     } else {
       this.buildHome();
     }
@@ -397,48 +575,47 @@ class EavesPanel extends EavesBase {
   // --- lights -------------------------------------------------------------------------
 
   buildHome() {
-    this.view = new HouseView("Your house with its lights");
+    this.makeView("Your house with its lights");
     this.view.setHouse(this.light.house);
     this.status = el("div", { class: "grow" });
     this.go = el("button", { class: "main", hidden: true }, "Turn on");
     this.cancel = el("button", { hidden: true, onclick: () => { this.endPreview(); this.update(); } }, "Back to live");
-    const custom = el("input", {
-      type: "color", "aria-label": "Any color", value: "#ff8800",
-      onchange: (ev) => this.color(ev.target.value.slice(1)),
-    });
+    this.wheel = new ColorWheel((color) => this.color(color));
     this.search = el("input", {
       type: "search", placeholder: "Find a scene", "aria-label": "Find a scene",
       oninput: () => this.listEffects(),
     });
     this.favorites = el("div", { class: "chips" });
     this.animations = el("div", { class: "chips" });
-    this.scenes = el("div", { class: "chips" });
+    this.categories = el("div", { class: "chips categories", role: "group", "aria-label": "Scene categories" });
+    this.scenes = el("div");
     this.favoriteBox = el("section", {}, el("h2", {}, "Favorites"), this.favorites);
     this.main.append(
       el("section", { class: "stage" },
         el("div", { class: "sky" }, this.view.root),
         el("div", { class: "row bar", "aria-live": "polite" }, this.status, this.cancel, this.go)),
       el("section", {}, this.basics(),
-        el("div", { class: "row swatches" },
-          ...SWATCHES.map(([name, hex]) => el("button", {
-            class: "swatch", title: name, "aria-label": name, style: `background:#${hex}`,
-            onclick: () => this.color(hex),
-          })), custom)),
+        el("div", { class: "colors" }, this.wheel.root,
+          el("div", {}, el("p", { class: "muted" }, "Drag around the wheel for any color, or pick one here."),
+            el("div", { class: "row" }, ...SWATCHES.map(([name, hex]) => el("button", {
+              class: "swatch", title: name, "aria-label": name, style: `background:#${hex}`,
+              onclick: () => this.color(rgb(hex)),
+            })))))),
       this.favoriteBox,
       el("section", {}, el("h2", {}, "Animations"),
-        el("p", { class: "muted" }, "Pick one to preview it on your house first."), this.animations),
+        el("p", { class: "muted" }, "Pick an animation or scene to see it on your house first."), this.animations),
       el("section", {}, el("div", { class: "row" }, el("h2", { class: "grow" }, "Govee scenes"), this.search),
         this.light.scenes.length ? null
           : el("p", { class: "muted" }, "The scene list hasn't been downloaded yet. Reload this page in a minute."),
-        this.scenes),
+        this.categories, this.scenes),
     );
     this.update();
     this.showLive();
   }
 
-  color(hex) {
+  color(color) {
     this.endPreview();
-    this.turn(true, { rgb_color: rgb(hex) });
+    return this.turn(true, { rgb_color: color });
   }
 
   chip(name) {
@@ -453,14 +630,28 @@ class EavesPanel extends EavesBase {
   }
 
   listEffects() {
-    const { favorites, animations, scenes } = this.light;
+    const { favorites, animations, scenes, categories } = this.light;
     const find = this.search.value.trim().toLowerCase();
     const known = favorites.filter((n) => animations.includes(n) || scenes.includes(n));
     this.favoriteBox.hidden = !known.length;
     this.favorites.replaceChildren(...known.map((n) => this.chip(n)));
     this.animations.replaceChildren(...animations.map((n) => this.chip(n)));
-    this.scenes.replaceChildren(
-      ...scenes.filter((n) => n.toLowerCase().includes(find)).map((n) => this.chip(n)));
+    // A search looks everywhere, whichever category is open.
+    const open = !find && categories.has(this.category) ? this.category : null;
+    this.categories.replaceChildren(...["All", ...categories.keys()].map((name) => el("button", {
+      "aria-pressed": String(name === (open ?? "All")),
+      onclick: () => { this.category = name; this.search.value = ""; this.listEffects(); },
+    }, name)));
+    this.categories.hidden = categories.size < 2;
+    const groups = [...categories]
+      .filter(([name]) => !open || name === open)
+      .map(([name, list]) => [name, list.filter((n) => n.toLowerCase().includes(find))])
+      .filter(([, list]) => list.length);
+    this.scenes.replaceChildren(...groups.flatMap(([name, list]) => [
+      open || categories.size < 2 ? null : el("h3", {}, name),
+      el("div", { class: "chips" }, ...list.map((n) => this.chip(n))),
+    ].filter(Boolean)));
+    if (find && !groups.length) this.scenes.replaceChildren(el("p", { class: "muted" }, "No scenes match."));
   }
 
   async star(name) {
@@ -486,25 +677,18 @@ class EavesPanel extends EavesBase {
       if (worked) this.endPreview();
       this.update();
     };
+    this.drawable = true;
     this.update();
-    if (this.light.animations.includes(name)) {
-      try {
-        const { frames, interval } = await this.ask("preview", { entry_id: this.light.entry_id, effect: name });
-        if (this.picked !== name || !this.isConnected) return;
-        let step = 0;
-        const draw = () => this.view.setColors(frames[step++ % frames.length]);
-        draw();
-        this.previewTimer = setInterval(draw, interval * 1000);
-      } catch (err) {
-        this.say(err.message);
-      }
-    }
+    this.player.play(name).then((worked) => {
+      if (worked || this.picked !== name) return;
+      this.drawable = false;
+      this.update();
+      this.showLive();
+    });
     this.view.root.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }
 
   endPreview() {
-    clearInterval(this.previewTimer);
-    this.previewTimer = null;
     this.picked = null;
     this.showLive();
   }
@@ -512,39 +696,46 @@ class EavesPanel extends EavesBase {
   update() {
     if (!this.power || this.tab !== "home") return;
     this.syncBasics();
+    if (this.nowPlaying() === "On") this.wheel.follow(this.state.attributes.hs_color);
     this.listEffects();
     this.go.hidden = this.cancel.hidden = !this.picked;
     const line = (title, text) => this.status.replaceChildren(
       el("strong", {}, title), text ? el("div", { class: "muted" }, text) : "");
-    if (this.picked && this.light.animations.includes(this.picked)) {
-      line(`Preview: ${this.picked}`, "Your lights haven't changed yet.");
+    const about = "The colors are Govee's; the movement is an estimate.";
+    if (this.picked && this.drawable) {
+      line(`Preview: ${this.picked}`, this.light.scenes.includes(this.picked)
+        ? `Your lights haven't changed yet. ${about}` : "Your lights haven't changed yet.");
     } else if (this.picked) {
-      line(this.picked, "Govee scenes can't be previewed. The picture still shows your lights now.");
+      line(this.picked, "This scene can't be drawn. The picture still shows your lights now.");
     } else {
-      line(`Now: ${this.nowPlaying()}`, this.live?.scene ? "A Govee scene is playing. Its colors can't be shown here." : "");
+      line(`Now: ${this.nowPlaying()}`, this.live?.scene ? about : "");
     }
   }
 
   showLive() {
-    if (!this.view || !this.live || this.previewTimer || this.tab !== "home") return;
-    this.view.setColors(this.live.bulbs, this.live.brightness);
+    if (!this.view || !this.live || (this.picked && this.drawable) || this.tab !== "home") return;
+    this.drawLive();
     if (this.power) this.syncBasics();
   }
 
-  // --- house builder ------------------------------------------------------------------
+  // --- settings: the house builder ------------------------------------------------------------------
 
   buildHouse() {
-    // Unsaved changes are kept while looking at the other tab.
+    // Unsaved changes are kept while looking at another tab.
     if (!this.changed) this.draft = structuredClone(this.light.house);
-    this.view = new HouseView("Your house, one color per piece");
+    this.makeView("Your house, one color per piece");
     this.placed = el("div", { class: "grow" });
     this.pieces = el("ol", { class: "pieces" });
     this.saveButton = el("button", { class: "main", onclick: () => this.saveHouse() }, "Save");
     this.undo = el("button", { onclick: () => { this.changed = false; this.build(); } }, "Undo changes");
+    this.check = el("button", { onclick: () => this.showOnLights() });
+    this.showing = false;
+    this.labelCheck();
     this.main.append(
       el("section", { class: "stage" },
         el("div", { class: "sky" }, this.view.root),
-        el("div", { class: "row bar" }, this.placed, this.undo, this.saveButton)),
+        el("div", { class: "row bar" }, this.placed, this.undo, this.check, this.saveButton),
+        el("p", { class: "muted under" }, "Show on my lights colors each piece on the real lights as it is here, so you can see which bulbs belong to it.")),
       el("section", {}, el("h2", {}, "Start from a shape"),
         el("p", { class: "muted" }, "This replaces the pieces below. Bulbs are shared out evenly, then you can adjust them."),
         el("div", { class: "chips" }, ...Object.entries(TEMPLATES).map(([name, shape]) =>
@@ -557,13 +748,6 @@ class EavesPanel extends EavesBase {
         this.pieces,
         el("div", { class: "chips" }, ...Object.entries(PIECES).map(([type, info]) =>
           el("button", { onclick: () => this.addPiece(type) }, `+ ${info.label}`)))),
-      el("section", {}, el("h2", {}, "Check it on the real lights"),
-        el("p", { class: "muted" }, "Lights each piece in the color shown above, so you can see which bulbs belong to it."),
-        el("div", { class: "row" },
-          el("button", { onclick: () => this.showOnLights() }, "Show pieces on my lights"),
-          el("button", {
-            onclick: () => this.call("govee_eaves", "stream_stop", { device_id: this.light.device_id }),
-          }, "Stop showing"))),
     );
     this.listPieces();
   }
@@ -580,6 +764,10 @@ class EavesPanel extends EavesBase {
   edited() {
     this.changed = true;
     this.drawDraft();
+    if (this.showing) {
+      clearTimeout(this.resend);
+      this.resend = setTimeout(() => { if (this.showing) this.sendPieces(); }, 400);
+    }
   }
 
   drawDraft() {
@@ -666,11 +854,385 @@ class EavesPanel extends EavesBase {
     }
   }
 
-  showOnLights() {
+  labelCheck() {
+    this.check.textContent = this.showing ? "Stop showing" : "Show on my lights";
+    this.check.setAttribute("aria-pressed", String(this.showing));
+  }
+
+  async showOnLights() {
+    if (this.showing) return this.stopShowing();
+    if (await this.sendPieces()) {
+      this.showing = true;
+      this.labelCheck();
+    }
+  }
+
+  async sendPieces() {
     const colors = this.pieceColors();
     const bulbs = this.view.owner.map((index) => rgb(colors[index])).slice(0, this.light.lights);
-    if (!bulbs.length) return this.say("Give a piece some bulbs first.");
+    if (!bulbs.length) {
+      this.say("Give a piece some bulbs first.");
+      return false;
+    }
     return this.call("govee_eaves", "stream_lights", { device_id: this.light.device_id, colors: bulbs });
+  }
+
+  /** Also when leaving the settings, so the lights don't keep showing the pieces. */
+  async stopShowing() {
+    if (!this.showing) return;
+    this.showing = false;
+    this.labelCheck();
+    await this.call("govee_eaves", "stream_stop", { device_id: this.light.device_id });
+  }
+
+  // --- calendar -----------------------------------------------------------------------
+
+  async buildCalendar() {
+    this.view = null;
+    this.calendarBox = el("div", { class: "calendar" });
+    this.main.append(this.calendarBox);
+    if (this.plan) this.drawCalendar();
+    await this.loadCalendar();
+  }
+
+  async loadCalendar() {
+    const light = this.light;
+    try {
+      // The home's date, which may differ from this browser's.
+      this.month ??= new Intl.DateTimeFormat("en-CA", { timeZone: this._hass.config.time_zone, year: "numeric", month: "2-digit" })
+        .formatToParts(new Date()).filter((p) => p.type !== "literal").map((p) => p.value).join("-");
+      const first = `${this.month}-01`;
+      const weekday = (new Date(first).getUTCDay() - this.firstWeekday + 7) % 7;
+      const start = addDays(first, -weekday);
+      const plan = await this.ask("calendar", { entry_id: light.entry_id, start, days: 42 });
+      if (this.light !== light || this.tab !== "calendar") return;
+      this.plan = { ...plan, start };
+      this.day ??= plan.today;
+      this.drawCalendar();
+      // Keep up when the next rule begins or this one ends.
+      const change = Date.parse(plan.now?.end ?? plan.next?.start) - Date.now();
+      clearTimeout(this.calendarTimer);
+      if (change < 86400000) {
+        this.calendarTimer = setTimeout(() => { if (this.tab === "calendar") this.loadCalendar(); }, Math.max(5000, change + 2000));
+      }
+    } catch (err) {
+      this.say(err.message);
+    }
+  }
+
+  /** 0 is Sunday. */
+  get firstWeekday() {
+    const chosen = this._hass.locale?.first_weekday;
+    const day = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"].indexOf(chosen);
+    if (day >= 0) return day;
+    try {
+      const locale = new Intl.Locale(this._hass.locale.language);
+      return ((locale.getWeekInfo?.() ?? locale.weekInfo)?.firstDay ?? 7) % 7;
+    } catch { return 0; }
+  }
+
+  clock(when, timeZone = this._hass.config.time_zone) {
+    const format = this._hass.locale?.time_format;
+    return new Date(when).toLocaleTimeString(this._hass.locale?.language, {
+      hour: "numeric", minute: "2-digit", timeZone,
+      ...(format === "12" || format === "24" ? { hour12: format === "12" } : {}),
+    });
+  }
+
+  longDay(iso) {
+    if (iso === this.plan.today) return "Today";
+    if (iso === addDays(this.plan.today, 1)) return "Tomorrow";
+    return new Date(iso).toLocaleDateString(this._hass.locale?.language, { weekday: "long", month: "long", day: "numeric", timeZone: "UTC" });
+  }
+
+  moment(m) {
+    if (m.type === "time") {
+      const [hour, minute] = m.time.split(":");
+      return this.clock(Date.UTC(2024, 0, 1, hour, minute), "UTC");
+    }
+    const n = Math.abs(m.offset);
+    return n ? `${n} min ${m.offset < 0 ? "before" : "after"} ${m.type}` : m.type;
+  }
+
+  /** "Every day · Dec 1 – Jan 6 · sunset to 11:00 PM" */
+  when(rule) {
+    const parts = [];
+    if (!rule.date) {
+      const days = [...rule.days].sort().join("");
+      parts.push({ "0123456": "Every day", "01234": "Weekdays", "56": "Weekends" }[days]
+        ?? rule.days.map((d) => DAYS[d].slice(0, 3)).join(", "));
+      if (rule.season) {
+        const short = (md) => `${MONTHS[Number(md.slice(0, 2)) - 1].slice(0, 3)} ${Number(md.slice(3))}`;
+        parts.push(`${short(rule.season.from)} – ${short(rule.season.to)}`);
+      }
+    }
+    parts.push(rule.hours ? `${this.moment(rule.hours.start)} to ${this.moment(rule.hours.end)}`
+      : rule.look.type === "off" ? "all evening" : "whenever the lights are scheduled on");
+    return parts.join(" · ");
+  }
+
+  lookName({ type, effect, brightness }) {
+    if (type === "off") return "Off";
+    return `${type === "effect" ? effect : "One color"}${brightness < 100 ? `, ${brightness}%` : ""}`;
+  }
+
+  drawCalendar() {
+    const { plan, month } = this;
+    const admin = this._hass.user?.is_admin;
+    const byDay = new Map();
+    for (const slot of plan.slots) byDay.set(slot.day, [...(byDay.get(slot.day) ?? []), slot]);
+    const turnPage = (by) => {
+      const [y, m] = month.split("-").map(Number);
+      this.month = isoDay(new Date(Date.UTC(y, m - 1 + by, 1))).slice(0, 7);
+      this.loadCalendar();
+    };
+    const cells = Array.from({ length: 42 }, (_, i) => {
+      const day = addDays(plan.start, i);
+      const slots = byDay.get(day) ?? [];
+      const changed = plan.rules.some((r) => r.date === day && r.enabled);
+      return el("button", {
+        class: `day${day.slice(0, 7) === month ? "" : " other"}${day === plan.today ? " today" : ""}`,
+        "aria-pressed": String(day === this.day),
+        "aria-label": `${this.longDay(day)}: ${slots.map((s) => s.name).join(", ") || "nothing scheduled"}`,
+        onclick: () => { this.day = day; this.drawCalendar(); },
+      },
+      el("span", { class: "number" }, String(Number(day.slice(8))), changed ? el("span", { class: "changed", title: "Changed for this day" }, "✎") : null),
+      ...slots.slice(0, 3).map((slot) => el("span", { class: "entry" }, sample(slot.colors), el("span", { class: "label" }, slot.name))),
+      slots.length > 3 ? el("span", { class: "label more" }, `+${slots.length - 3} more`) : null);
+    });
+    if (cells.slice(35).every((c) => c.classList.contains("other"))) cells.splice(35);
+    const { now, next } = plan;
+    const nextText = next ? `Next: ${next.name}, ${this.longDay(next.day).replace(/^To/, "to")} at ${this.clock(next.start)}.` : "";
+    const slots = byDay.get(this.day) ?? [];
+    const own = plan.rules.filter((r) => r.date === this.day);
+    const rules = plan.rules.filter((r) => !r.date);
+    this.calendarBox.replaceChildren(
+      el("section", {},
+        el("strong", {}, now ? `${now.name} until ${this.clock(now.end)}` : "Nothing scheduled right now"),
+        el("div", { class: "muted" }, nextText || (now ? "" : "Add a rule to switch your lights on by themselves.")),
+        el("p", { class: "muted last" }, "A color or scene you pick by hand stays until the calendar's next change.")),
+      el("section", {},
+        el("div", { class: "row monthbar" },
+          el("h2", { class: "grow" }, `${MONTHS[Number(month.slice(5)) - 1]} ${month.slice(0, 4)}`),
+          el("button", { onclick: () => { this.month = plan.today.slice(0, 7); this.day = plan.today; this.loadCalendar(); } }, "Today"),
+          el("button", { "aria-label": "Previous month", onclick: () => turnPage(-1) }, "‹"),
+          el("button", { "aria-label": "Next month", onclick: () => turnPage(1) }, "›")),
+        el("div", { class: "month" },
+          ...Array.from({ length: 7 }, (_, i) => el("span", { class: "weekday" }, DAYS[(this.firstWeekday + i + 6) % 7].slice(0, 3))),
+          ...cells)),
+      el("section", {},
+        el("div", { class: "row" }, el("h2", { class: "grow" }, this.longDay(this.day)),
+          admin ? el("button", { class: "main", onclick: () => this.editRule(null, this.day) }, "Change this day") : null),
+        slots.length ? null : el("p", { class: "muted last" }, "Nothing is scheduled."),
+        el("ul", { class: "list" }, ...slots.map((slot) => el("li", {}, sample(slot.colors),
+          el("div", { class: "grow" }, el("strong", {}, slot.name),
+            el("div", { class: "muted" }, `${this.clock(slot.start)} – ${this.clock(slot.end)} · ${this.lookName(slot.look)}`))))),
+        own.length && admin ? el("h3", {}, "Changes for this day only") : null,
+        own.length && admin ? el("ul", { class: "list" }, ...own.map((rule) => this.ruleRow(rule, own))) : null),
+      el("section", {},
+        el("div", { class: "row" }, el("h2", { class: "grow" }, "Rules"),
+          admin ? el("button", { class: "main", onclick: () => this.editRule() }, "Add a rule") : null),
+        el("p", { class: "muted" }, "Where rules overlap, the higher one wins. Changes to a single day always come first."),
+        rules.length ? el("ol", { class: "list" }, ...rules.map((rule) => this.ruleRow(rule, rules))) : null,
+        rules.length || !admin ? null : el("div", { class: "chips" },
+          el("button", { onclick: () => this.editRule({ name: "Every night", hours: this.evening() }) }, "Every night, sunset to 11 PM"),
+          el("button", { onclick: () => this.editRule({ name: "Christmas", season: { from: "12-01", to: "01-01" }, look: { type: "effect", effect: "Christmas" } }) }, "A Christmas theme for December"))),
+    );
+  }
+
+  evening() {
+    return { start: { type: "sunset", time: "18:00", offset: 0 }, end: { type: "time", time: "23:00", offset: 0 } };
+  }
+
+  ruleRow(rule, group) {
+    const admin = this._hass.user?.is_admin;
+    const i = group.indexOf(rule);
+    const swap = (to) => {
+      const list = [...this.plan.rules];
+      const [a, b] = [list.indexOf(rule), list.indexOf(group[to])];
+      [list[a], list[b]] = [list[b], list[a]];
+      this.saveRules(list);
+    };
+    return el("li", { class: rule.enabled ? "" : "disabled" }, sample(rule.colors),
+      el("div", { class: "grow" }, el("strong", {}, rule.name),
+        el("div", { class: "muted" }, `${this.when(rule)} · ${this.lookName(rule.look)}`)),
+      admin ? el("span", { class: "tools" },
+        el("label", { class: "row check", title: "Use this rule" }, el("input", {
+          type: "checkbox", checked: rule.enabled, "aria-label": `Use ${rule.name}`,
+          onchange: (ev) => this.saveRules(this.plan.rules.map((r) => (r === rule ? { ...r, enabled: ev.target.checked } : r))),
+        })),
+        el("button", { "aria-label": `Move ${rule.name} up`, disabled: i === 0, onclick: () => swap(i - 1) }, "↑"),
+        el("button", { "aria-label": `Move ${rule.name} down`, disabled: i === group.length - 1, onclick: () => swap(i + 1) }, "↓"),
+        el("button", { "aria-label": `Edit ${rule.name}`, onclick: () => this.editRule(rule, rule.date) }, "Edit")) : null);
+  }
+
+  async saveRules(rules) {
+    try {
+      await this.ask("save_rules", {
+        entry_id: this.light.entry_id, rules: rules.map(({ colors, ...rule }) => rule),
+      });
+      await this.loadCalendar();
+      return true;
+    } catch (err) {
+      this.say(err.message);
+      this.drawCalendar(); // back to what is saved
+      return false;
+    }
+  }
+
+  /** Add or change a rule. With a date it's a change to that day only. */
+  editRule(given = null, date = null) {
+    const isNew = !given?.id;
+    const nothingThatDay = date && !this.plan.slots.some((s) => s.day === date);
+    const rule = structuredClone({
+      id: newId(), name: "", enabled: true, date, days: [0, 1, 2, 3, 4, 5, 6], season: null,
+      hours: !given && (!date || nothingThatDay) ? this.evening() : null,
+      ...given,
+      look: { type: "color", rgb: [255, 170, 80], effect: "", brightness: 100, ...given?.look },
+    });
+    const look = rule.look;
+    const { favorites, animations, categories } = this.light;
+    const known = [...animations, ...this.light.scenes];
+    if (look.type === "effect" && !known.includes(look.effect)) look.effect = known[0] ?? "";
+    let hours = rule.hours ?? this.evening();
+    let season = rule.season ?? { from: "12-01", to: "12-31" };
+    const problem = el("p", { class: "problem", role: "alert", hidden: true });
+
+    const view = new HouseView("How it looks on your house");
+    view.setHouse(this.light.house);
+    const player = new Player(view, (type, data) => this.ask(type, { entry_id: this.light.entry_id, ...data }));
+    const draw = () => {
+      const level = (look.brightness * 255) / 100;
+      const all = (color) => view.setColors(Array(this.light.lights).fill(color), level);
+      if (look.type === "effect" && look.effect) {
+        player.play(look.effect, level).then((ok) => { if (!ok && player.name === look.effect) all(null); });
+        return;
+      }
+      player.stop();
+      all(look.type === "off" ? "000000" : look.rgb.map((c) => c.toString(16).padStart(2, "0")).join(""));
+    };
+
+    const choice = (label, options, value, onpick) => el("div", { class: "chips choice", role: "group", "aria-label": label },
+      ...options.map(([id, text]) => el("button", {
+        type: "button", "aria-pressed": String(id === value),
+        onclick: (ev) => {
+          for (const b of ev.target.parentElement.children) b.setAttribute("aria-pressed", String(b === ev.target));
+          onpick(id);
+        },
+      }, text)));
+    const name = el("input", {
+      type: "text", maxLength: 60, value: rule.name, "aria-label": "Name",
+      placeholder: date ? "For example: Christmas Eve" : "For example: Every night",
+    });
+    const wheel = new ColorWheel(async (color) => { look.rgb = color; draw(); });
+    wheel.set(...toHs(look.rgb));
+    const colorBox = el("div", { class: "colors small" }, wheel.root,
+      el("div", { class: "row" }, ...SWATCHES.map(([label, hex]) => el("button", {
+        type: "button", class: "swatch", title: label, "aria-label": label, style: `background:#${hex}`,
+        onclick: () => { look.rgb = rgb(hex); wheel.set(...toHs(look.rgb)); draw(); },
+      }))));
+    const groups = [["Favorites", favorites.filter((n) => known.includes(n))], ["Animations", animations], ...categories];
+    const effect = el("select", { "aria-label": "Effect", onchange: (ev) => { look.effect = ev.target.value; draw(); } },
+      ...groups.filter(([, list]) => list.length).map(([label, list]) => el("optgroup", { label }, ...list.map((n) => el("option", { value: n }, n)))));
+    if (look.effect) effect.value = look.effect;
+    const levelText = el("span", { class: "muted" }, `${look.brightness}%`);
+    const level = el("div", { class: "row" }, "Brightness", el("div", { class: "grow" }, el("input", {
+      type: "range", min: 1, max: 100, value: look.brightness, "aria-label": "Brightness",
+      oninput: (ev) => { look.brightness = Number(ev.target.value); levelText.textContent = `${look.brightness}%`; draw(); },
+    })), levelText);
+    const showLook = () => {
+      if (look.type === "effect" && !look.effect) look.effect = effect.value;
+      colorBox.hidden = look.type !== "color";
+      effect.hidden = look.type !== "effect";
+      level.hidden = look.type === "off";
+      draw();
+    };
+
+    const momentField = (label, key) => {
+      const m = hours[key];
+      const time = el("input", { type: "time", value: m.time, required: true, "aria-label": `${label} time`, onchange: (ev) => { if (ev.target.value) m.time = ev.target.value.slice(0, 5); } });
+      const offset = el("label", { class: "field" }, el("input", {
+        type: "number", min: -240, max: 240, value: m.offset, "aria-label": `${label}: minutes after, or before with a minus`,
+        onchange: (ev) => { m.offset = Math.max(-240, Math.min(240, Math.round(Number(ev.target.value)) || 0)); ev.target.value = m.offset; },
+      }), "min after (− for before)");
+      const sync = () => { time.hidden = m.type !== "time"; offset.hidden = m.type === "time"; };
+      const type = el("select", { "aria-label": label, onchange: (ev) => { m.type = ev.target.value; sync(); } },
+        ...[["sunset", "Sunset"], ["sunrise", "Sunrise"], ["time", "At a time"]].map(([value, text]) =>
+          el("option", { value, selected: m.type === value }, text)));
+      sync();
+      return el("div", { class: "row moment" }, el("span", { class: "word" }, label), type, time, offset);
+    };
+    const hourBox = el("div", {}, momentField("From", "start"), momentField("Until", "end"));
+    let ownHours = Boolean(rule.hours);
+    hourBox.hidden = !ownHours;
+
+    const dayBox = el("div", { class: "chips" }, ...DAYS.map((label, i) => el("button", {
+      type: "button", class: "pickday", "aria-pressed": String(rule.days.includes(i)), "aria-label": label,
+      onclick: (ev) => {
+        rule.days = rule.days.includes(i) ? rule.days.filter((d) => d !== i) : [...rule.days, i].sort();
+        ev.target.setAttribute("aria-pressed", String(rule.days.includes(i)));
+      },
+    }, label.slice(0, 3))));
+    const dateField = (label, key) => {
+      const month = el("select", { "aria-label": `${label} month` }, ...MONTHS.map((m, i) => el("option", { value: i + 1, selected: i + 1 === Number(season[key].slice(0, 2)) }, m)));
+      const day = el("input", { type: "number", min: 1, max: 31, value: Number(season[key].slice(3)), "aria-label": `${label} day` });
+      const sync = () => {
+        const most = new Date(Date.UTC(2024, Number(month.value), 0)).getUTCDate(); // a leap year
+        day.value = Math.max(1, Math.min(most, Math.round(Number(day.value)) || 1));
+        season[key] = `${month.value.padStart(2, "0")}-${day.value.padStart(2, "0")}`;
+      };
+      month.onchange = day.onchange = sync;
+      return el("div", { class: "row moment" }, el("span", { class: "word" }, label), month, day);
+    };
+    const seasonBox = el("div", {}, dateField("From", "from"), dateField("Until", "to"));
+    let seasonal = Boolean(rule.season);
+    seasonBox.hidden = !seasonal;
+
+    const close = () => dialog.close();
+    const save = el("button", { class: "main" }, "Save");
+    const form = el("form", {
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        const fail = (text) => { problem.textContent = text; problem.hidden = false; };
+        if (!rule.days.length) return fail("Pick at least one day of the week.");
+        if (look.type === "effect" && !look.effect) return fail("There are no effects to pick yet.");
+        const { colors, ...clean } = rule;
+        Object.assign(clean, {
+          name: name.value.trim() || (look.type === "effect" ? look.effect : look.type === "off" ? "Off" : "One color"),
+          hours: ownHours ? hours : null, season: !date && seasonal ? season : null,
+        });
+        // New ones go first, so they show up where they were just set.
+        const list = isNew ? [clean, ...this.plan.rules] : this.plan.rules.map((r) => (r.id === clean.id ? clean : r));
+        save.disabled = true;
+        if (await this.saveRules(list)) close();
+        save.disabled = false;
+      },
+    },
+    el("h2", {}, date ? `Change ${this.longDay(date).replace(/^T/, "t")}` : isNew ? "New rule" : "Edit rule"),
+    el("div", { class: "sky" }, view.root),
+    el("h3", {}, "What to show"),
+    choice("What to show", [["color", "One color"], ["effect", "Animation or scene"], ["off", "Off"]], look.type, (id) => { look.type = id; showLook(); }),
+    el("div", { class: "part" }, colorBox, effect, level),
+    date ? null : el("h3", {}, "Days"),
+    date ? null : dayBox,
+    date ? null : el("div", { class: "part" },
+      choice("Time of year", [["all", "All year"], ["season", "Part of the year"]], seasonal ? "season" : "all", (id) => { seasonal = id === "season"; seasonBox.hidden = !seasonal; }),
+      seasonBox),
+    el("h3", {}, "Hours"),
+    choice("Hours", [["own", "Set hours"], ["any", date ? "Its usual hours" : "Whenever the lights are scheduled on"]], ownHours ? "own" : "any", (id) => { ownHours = id === "own"; hourBox.hidden = !ownHours; }),
+    el("div", { class: "part" }, hourBox),
+    el("h3", {}, "Name"), name, problem,
+    el("div", { class: "row actions" },
+      isNew ? null : el("button", {
+        type: "button",
+        onclick: async () => { if (await this.saveRules(this.plan.rules.filter((r) => r.id !== rule.id))) close(); },
+      }, "Delete"),
+      el("span", { class: "grow" }),
+      el("button", { type: "button", onclick: close }, "Cancel"), save));
+    const dialog = el("dialog", { "aria-label": date ? "Change a day" : "Rule", onclose: () => { player.stop(); dialog.remove(); } }, form);
+    this.shadowRoot.append(dialog);
+    showLook();
+    dialog.showModal();
   }
 }
 
@@ -681,6 +1243,9 @@ const PANEL_STYLES = `
   header select { color: var(--primary-text-color); }
   h1 { font-size: 20px; font-weight: 400; margin: 0; flex: 1; }
   h2 { font-size: 18px; font-weight: 500; margin: 0 0 8px; }
+  h3 { font-size: 15px; font-weight: 500; margin: 16px 0 8px; }
+  .categories { margin-bottom: 12px; }
+  .categories button[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
   nav { display: flex; gap: 4px; }
   nav button { opacity: .8; } nav button[aria-selected=true] { opacity: 1; border-color: currentColor; }
   main { max-width: 1000px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
@@ -690,9 +1255,12 @@ const PANEL_STYLES = `
   .stage { padding: 8px; position: sticky; top: 0; z-index: 1; }
   .bar { padding: 8px 8px 0; min-height: 52px; }
   section > .row + .chips { margin-top: 12px; }
-  .swatches { margin-top: 12px; }
+  .colors { display: flex; align-items: center; gap: 24px; margin-top: 16px; }
+  .wheel { position: relative; flex: none; width: 200px; height: 200px; border-radius: 50%; cursor: crosshair; touch-action: none;
+    background: radial-gradient(closest-side, #fff, transparent), conic-gradient(from 90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); }
+  .wheel:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 4px; }
+  .dot-mark { position: absolute; width: 28px; height: 28px; margin: -14px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 0 4px rgba(0,0,0,.7); pointer-events: none; }
   .swatch { width: 40px; height: 40px; border-radius: 50%; padding: 0; }
-  input[type=color] { width: 48px; height: 40px; padding: 2px; border: 1px solid var(--divider-color); border-radius: 8px; background: transparent; cursor: pointer; }
   input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--primary-color); }
   .pieces { list-style: none; margin: 12px 0; padding: 0; }
   .pieces li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; border-top: 1px solid var(--divider-color); }
@@ -701,8 +1269,36 @@ const PANEL_STYLES = `
   .dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--divider-color); }
   .field { display: flex; align-items: center; gap: 6px; }
   .tools { display: flex; gap: 4px; } .tools button { padding: 6px 12px; }
+  .gear { font-size: 22px; line-height: 1; padding: 4px 12px; }
+  .under { margin: 4px 8px 4px; } .last { margin-bottom: 0; }
+  h2.grow { margin: 0; } .grow { flex: 1; min-width: 0; }
+  .calendar { display: grid; gap: 16px; } .calendar > * { min-width: 0; }
+  .monthbar { margin-bottom: 12px; gap: 8px; }
+  .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+  .weekday { text-align: center; font-size: 13px; color: var(--secondary-text-color); }
+  .day { border-radius: 8px; min-height: 84px; padding: 6px; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 3px; text-align: left; }
+  .day.other { opacity: .45; } .day.today .number { color: var(--primary-color); font-weight: 700; }
+  .day[aria-pressed=true] { border-color: var(--primary-color); box-shadow: inset 0 0 0 1px var(--primary-color); }
+  .number { display: flex; justify-content: space-between; font-size: 13px; }
+  .entry { display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .label { font-size: 12px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sample { flex: none; width: 14px; height: 14px; border-radius: 4px; border: 1px solid var(--divider-color); }
+  .list { list-style: none; margin: 0; padding: 0; }
+  .list li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; border-top: 1px solid var(--divider-color); }
+  .list li:first-child { border-top: 0; } .list .sample { width: 24px; height: 24px; }
+  .list .grow { min-width: 180px; } .list .disabled > :not(.tools) { opacity: .5; }
+  dialog { width: min(560px, calc(100vw - 16px)); max-height: calc(100dvh - 32px); padding: 16px; border: 1px solid var(--divider-color); border-radius: 16px; background: var(--ha-card-background, var(--card-background-color)); color: var(--primary-text-color); }
+  dialog::backdrop { background: rgba(0,0,0,.55); }
+  dialog .house { max-height: 22vh; }
+  .choice button[aria-pressed=true], .pickday[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .part { margin-top: 12px; } .part select { max-width: 100%; }
+  .small .wheel { width: 130px; height: 130px; } .colors.small { margin: 0 0 12px; }
+  .moment { margin-top: 8px; } .word { width: 44px; }
+  input[type=text], input[type=time] { background: var(--primary-background-color); border: 1px solid var(--divider-color); border-radius: 8px; min-height: 36px; padding: 4px 10px; }
+  input[type=text] { width: 100%; }
+  .problem { color: var(--error-color, #db4437); margin: 12px 0 0; } .actions { margin-top: 16px; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 12px 18px; border-radius: 8px; background: #323232; color: #fff; z-index: 2; }
-  @media (max-width: 600px) { main { padding: 8px; gap: 8px; } section { padding: 12px; } .stage .house { max-height: 30vh; } }
+  @media (max-width: 600px) { main { padding: 8px; gap: 8px; } section { padding: 12px; } .stage .house { max-height: 30vh; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
 `;
 
 class EavesCard extends EavesBase {
@@ -738,7 +1334,7 @@ class EavesCard extends EavesBase {
     }
     this.now = el("span", { class: "muted" });
     this.chips = el("div", { class: "chips" });
-    this.view = new HouseView("Your house with its lights");
+    this.makeView("Your house with its lights");
     this.view.setHouse(this.light.house);
     card.append(
       el("div", { class: "row" }, el("span", { class: "title grow" }, this.config?.title ?? this.light.name), this.now),
@@ -769,13 +1365,16 @@ class EavesCard extends EavesBase {
 
   showLive() {
     if (!this.view || !this.live) return;
-    this.view.setColors(this.live.bulbs, this.live.brightness);
+    this.drawLive();
     this.syncBasics();
   }
 }
 
-// The page and the card load the same file, which may run more than once.
-if (!customElements.get("govee-eaves-panel")) customElements.define("govee-eaves-panel", EavesPanel);
+// The page and the card load the same file, which may run more than once. The page's name
+// carries the version (see panel.py).
+const VERSION = new URL(import.meta.url).searchParams.get("v") ?? "dev";
+const PANEL = `govee-eaves-panel-${VERSION.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+if (!customElements.get(PANEL)) customElements.define(PANEL, EavesPanel);
 if (!customElements.get("govee-eaves-card")) {
   customElements.define("govee-eaves-card", EavesCard);
   window.customCards = window.customCards || [];

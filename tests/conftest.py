@@ -40,7 +40,10 @@ def library(aioclient_mock):
     natural = [scene("Sunrise", 11219, bytes(range(40))), scene("Milky\xa0Way", 300, b"abc")]
     other = [scene("Rainbow", 22), scene("Sunrise", 5), scene("Chase", 6), {"sceneName": "Bad"},
              scene("Zero", 0), {"sceneName": "Broken", "lightEffects": [{"sceneCode": "x"}]}]
-    payload = {"data": {"categories": [{"scenes": natural}, {"scenes": other}]}}
+    payload = {"data": {"categories": [
+        {"categoryName": "Natural", "scenes": natural},
+        {"categoryName": "Life", "scenes": other},
+    ]}}
     aioclient_mock.get("https://app2.govee.com/appsku/v1/light-effect-libraries", json=payload)
     return aioclient_mock
 

@@ -13,10 +13,10 @@ import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from . import protocol
-from .const import COALESCE_DELAY, FOLLOW_SETTLE, SEND_GAP, STREAM_KEEPALIVE
+from . import effects, protocol
+from .const import COALESCE_DELAY, FOLLOW_SETTLE, SEND_GAP, STREAM_EXPIRES, STREAM_KEEPALIVE
 from .scenes import Scene
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,12 +64,15 @@ class GoveeEavesDevice:
         self._flush_handle: asyncio.TimerHandle | None = None
         self._send_lock = asyncio.Lock()
         self._keepalive: asyncio.Task | None = None
+        self._expiry: asyncio.TimerHandle | None = None
         self._last_frame: bytes | None = None
         # The colors in the latest streamed frame, for showing the lights on screen.
         self.frame: list[protocol.RGB] | None = None
         self.on_frame: Callable[[], None] | None = None
         self.effect: str | None = None  # name of the running effect, if any
         self._effect_task: asyncio.Task | None = None
+        # What the main light showed when Home Assistant last stopped.
+        self.effect_before_restart: str | None = None
 
     # --- lifecycle ---------------------------------------------------------------------
 
@@ -169,6 +172,22 @@ class GoveeEavesDevice:
     def set_scenes(self, scenes: dict[str, Scene]) -> None:
         self.scenes = scenes
         self._notify()
+
+    @property
+    def animations(self) -> list[str]:
+        """Names of the animations. They need a bulb count."""
+        return list(effects.LABELS.values()) if self.light_count else []
+
+    async def async_play(self, name: str) -> None:
+        """Start a scene or animation by the name in the main light's effect list."""
+        if name in self.scenes:
+            await self.async_play_scene(name)
+            return
+        key = next((k for k, label in effects.LABELS.items() if label == name), None)
+        if key is None:
+            raise ServiceValidationError(f"These lights have no effect called {name!r}")
+        frames = effects.make_effect(key, self.check_stream())
+        await self.async_start_effect(key, frames, effects.DEFAULT_INTERVAL)
 
     async def async_play_scene(self, name: str) -> None:
         """The controller plays these by itself, so there is nothing to keep sending."""
@@ -305,12 +324,12 @@ class GoveeEavesDevice:
         frame = protocol.razer_frame(colors)
         self._cancel_keepalive()
         await self._async_cancel_effect()
-        if not self.streaming:
-            await self._send([protocol.turn_message(True)])
-            # Enter streaming mode with a few copies, since UDP can drop one. This is only
-            # done when entering: re-sending it mid-stream may cause a visible blink.
-            await self._send([protocol.razer_message(protocol.RAZER_ON)], repeat=3)
-            self.streaming = True
+        # Enter streaming mode every time, with a few copies since UDP can drop one. The
+        # controller leaves the mode by itself when frames stop, or when an app takes over,
+        # and then ignores frames. Nothing tells us that it did.
+        await self._send([protocol.turn_message(True)])
+        await self._send([protocol.razer_message(protocol.RAZER_ON)], repeat=3)
+        self.streaming = True
         self._mark_power(True)
         self.scene = None
         self._last_frame = frame
@@ -323,6 +342,16 @@ class GoveeEavesDevice:
             self._keepalive = self.hass.async_create_background_task(
                 self._keep_streaming(), f"govee_eaves stream {self.host}"
             )
+        else:
+            self._expiry = self.hass.loop.call_later(STREAM_EXPIRES, self._stream_expired)
+
+    @callback
+    def _stream_expired(self) -> None:
+        """The lights have gone back to their normal mode without being told to."""
+        self._expiry = None
+        self.streaming = False
+        self._last_frame = self.frame = None
+        self._notify()
 
     async def _keep_streaming(self) -> None:
         while self.streaming and self._last_frame:
@@ -336,6 +365,9 @@ class GoveeEavesDevice:
         if self._keepalive:
             self._keepalive.cancel()
             self._keepalive = None
+        if self._expiry:
+            self._expiry.cancel()
+            self._expiry = None
 
     # --- effects (a new streamed frame every step) ---------------------------------------
 
@@ -347,6 +379,7 @@ class GoveeEavesDevice:
         first = [protocol.clamp_rgb(c) for c in next(frames)]
         protocol.razer_frame(first)  # raise bad input here, not in the background
         await self.async_stream(first, hold=False)
+        self._cancel_keepalive()  # the next steps keep it going
         self.effect = name
         self._effect_task = self.hass.async_create_background_task(
             self._run_effect(frames, interval), f"govee_eaves effect {name} {self.host}"

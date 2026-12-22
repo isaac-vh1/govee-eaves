@@ -39,7 +39,8 @@ set_pattern:
       required: true
       example: '["red", "green"]'
       selector:
-        object:
+        text:
+          multiple: true
     block:
       default: 1
       selector:
@@ -83,7 +84,8 @@ stream_lights:
       required: true
       example: '["red", "white", "white", "blue"]'
       selector:
-        object:
+        text:
+          multiple: true
     brightness:
       default: 255
       selector:
@@ -107,7 +109,8 @@ stream_pattern:
       required: true
       example: '["red", "white"]'
       selector:
-        object:
+        text:
+          multiple: true
     block:
       default: 1
       selector:
@@ -157,7 +160,8 @@ stream_effect:
     colors:
       example: '["red", "white"]'
       selector:
-        object:
+        text:
+          multiple: true
     speed:
       default: 5
       selector:

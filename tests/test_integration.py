@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_NAME
 from homeassistant.core import HomeAssistant
@@ -14,6 +15,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.govee_eaves import COLORS, device, protocol
 from custom_components.govee_eaves.const import (
     CONF_LIGHTS,
     CONF_MODEL,
@@ -52,7 +54,7 @@ async def setup(hass: HomeAssistant, segments=27, lights=0, entities=True) -> Mo
 
 
 def device_id(hass: HomeAssistant, entry) -> str:
-    return dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)}).id
+    return dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)[0].id
 
 
 async def settle() -> None:
@@ -62,7 +64,7 @@ async def settle() -> None:
 # --- setup screens ----------------------------------------------------------------------------
 
 
-async def test_config_flow(hass: HomeAssistant) -> None:
+async def test_config_flow(hass: HomeAssistant, controller) -> None:
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": config_entries.SOURCE_USER}
     )
@@ -317,3 +319,35 @@ async def test_unload(hass: HomeAssistant, controller) -> None:
     entry = await setup(hass)
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(
+    "typed", [["red", "green"], "red, green", "- red\n- green", ["#ff0000", [0, 255, 0]]]
+)
+def test_ways_to_give_colors(typed) -> None:
+    assert COLORS(typed) == [(255, 0, 0), (0, 255, 0)]
+
+
+@pytest.mark.parametrize("typed", ["", [], "red, nonsense"])
+def test_bad_color_lists(typed) -> None:
+    with pytest.raises(vol.Invalid):
+        COLORS(typed)
+
+
+async def test_every_start_enters_streaming_mode(hass: HomeAssistant, controller, monkeypatch) -> None:
+    """The controller leaves that mode by itself, or when another app takes over, and then
+    ignores frames until it is told to enter it again."""
+    monkeypatch.setattr(device, "STREAM_EXPIRES", 0.3)
+    entry = await setup(hass, lights=4)
+    lights = entry.runtime_data
+    for hold in (True, True, False):
+        controller.clear()
+        await lights.async_stream([RED, GREEN, RED, GREEN], hold=hold)
+        await asyncio.sleep(0.05)
+        packets = controller.razer_packets()
+        assert protocol.RAZER_ON in packets
+        assert packets[-1] == protocol.razer_frame([RED, GREEN, RED, GREEN])
+    assert lights.bulb_colors()[0] == RED
+    await asyncio.sleep(0.4)
+    assert not lights.streaming, "without hold the lights go back by themselves"
+    assert lights.bulb_colors() == [None] * 4, "to something that isn't known here"

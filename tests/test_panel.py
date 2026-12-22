@@ -29,6 +29,8 @@ async def test_list_and_save(hass: HomeAssistant, controller, hass_ws_client) ->
     client = await hass_ws_client(hass)
     (light,) = (await ask(client, "list"))["result"]
     assert (light["entity_id"], light["lights"]) == ("light.front_eaves", 6)
+    assert light["scenes"][:3] == ["Sunrise", "Milky Way", "Rainbow"], "in the app's order"
+    assert light["scene_categories"][:3] == ["Natural", "Natural", "Life"]
     assert light["house"]["pieces"][0]["bulbs"] == 6, "one straight run to begin with"
 
     house = {"pieces": [{"type": "peak", "bulbs": 4, "angle": 40}, {"type": "corner", "bulbs": 9}]}

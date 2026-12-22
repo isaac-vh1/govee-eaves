@@ -28,7 +28,7 @@ async def start(hass: HomeAssistant):
     )
 
 
-async def test_pick_found_lights(hass: HomeAssistant, network) -> None:
+async def test_pick_found_lights(hass: HomeAssistant, controller, network) -> None:
     network += [LAMP, EAVES]
     flow = await start(hass)
     assert flow["step_id"] == "pick"

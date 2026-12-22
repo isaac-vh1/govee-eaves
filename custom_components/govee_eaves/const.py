@@ -25,7 +25,10 @@ COALESCE_DELAY = 0.08  # seconds to gather segment changes (e.g. a light group) 
 FOLLOW_SETTLE = 45.0
 ADDRESS_CHECK = 600  # seconds between checks for a changed IP address or a missing scene list
 FOLLOW_SETTLE_MATTER = 5.0  # Matter lights report changes right away
-STREAM_KEEPALIVE = 2.0  # seconds between resends of a held stream frame
+# Seconds between resends of a held stream frame. Without them a real H705E went back to its
+# earlier color after about a minute.
+STREAM_KEEPALIVE = 2.0
+STREAM_EXPIRES = 90.0  # by then the lights have surely left a picture that isn't resent
 
 # Model -> suggested (segments, lights). The H705E (100 ft) is confirmed on a real set:
 # 72 bulbs in 18 segments of 4. The others assume the same 4 bulbs per segment.

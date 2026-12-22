@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -59,7 +60,8 @@ from .const import (
     SERVICE_STREAM_STOP,
 )
 from .device import GoveeEavesDevice
-from .panel import HOUSES, async_setup_panel, signal
+from .panel import CALENDARS, HOUSES, async_setup_panel, signal
+from .schedule import Calendar
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -136,6 +138,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
             hass, check, timedelta(seconds=ADDRESS_CHECK), cancel_on_shutdown=True
         )
     )
+    calendar = Calendar(hass, entry.entry_id, device, hass.data[HOUSES])
+    hass.data[CALENDARS][entry.entry_id] = calendar
+    entry.async_on_unload(calendar.async_stop)
+    await calendar.async_start()
     return True
 
 
@@ -303,7 +309,17 @@ def segment_list(value: Any) -> list[int]:
 
 BASE = {vol.Required(ATTR_DEVICE_ID): vol.All(cv.ensure_list, [cv.string])}
 BRIGHTNESS = vol.All(vol.Coerce(int), vol.Range(min=0, max=255))
-COLORS = vol.All(cv.ensure_list, vol.Length(min=1), [color])
+
+
+def color_list(value: Any) -> Any:
+    """A list of colors, also when typed as text: "red, green" or one color per line."""
+    if isinstance(value, str):
+        parts = (part.strip().removeprefix("- ").strip() for part in re.split(r"[,\n]", value))
+        return [part for part in parts if part]
+    return cv.ensure_list(value)
+
+
+COLORS = vol.All(color_list, vol.Length(min=1), [color])
 
 SET_SEGMENTS_SCHEMA = vol.Schema(
     {

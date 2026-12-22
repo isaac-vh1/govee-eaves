@@ -15,7 +15,6 @@ from homeassistant.components.light import (
 )
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -68,7 +67,10 @@ class EavesLight(LightEntity, RestoreEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        if not self._followed and (last := await self.async_get_last_state()) is not None:
+        last = await self.async_get_last_state()
+        if last is not None and last.state == STATE_ON:
+            self._device.effect_before_restart = last.attributes.get(ATTR_EFFECT)
+        if not self._followed and last is not None:
             self._device.power = last.state == STATE_ON
             if rgb := last.attributes.get(ATTR_RGB_COLOR):
                 self._device.rgb = tuple(rgb)  # type: ignore[assignment]
@@ -91,8 +93,7 @@ class EavesLight(LightEntity, RestoreEntity):
     @property
     def effect_list(self) -> list[str] | None:
         """Animations need a bulb count. Scenes appear once their list is downloaded."""
-        animations = effects.LABELS.values() if self._device.light_count else ()
-        names = [*animations, *self._device.scenes]
+        names = [*self._device.animations, *sorted(self._device.scenes, key=str.lower)]
         return [EFFECT_OFF, *names] if names else None
 
     @property
@@ -111,14 +112,8 @@ class EavesLight(LightEntity, RestoreEntity):
             await self._device.async_set_solid(kwargs[ATTR_RGB_COLOR])
         elif name == EFFECT_OFF:
             await self._device.async_set_solid(self._device.rgb)
-        elif name in self._device.scenes:
-            await self._device.async_play_scene(name)
         elif name is not None:
-            key = next((k for k, label in effects.LABELS.items() if label == name), None)
-            if key is None:
-                raise ServiceValidationError(f"These lights have no effect called {name!r}")
-            frames = effects.make_effect(key, self._device.check_stream())
-            await self._device.async_start_effect(key, frames, effects.DEFAULT_INTERVAL)
+            await self._device.async_play(name)
         elif not self.is_on or not kwargs:
             await self._device.async_turn_on()
         if ATTR_BRIGHTNESS in kwargs:

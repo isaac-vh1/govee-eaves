@@ -95,13 +95,15 @@ async def test_effect_service_runs_and_stops(hass: HomeAssistant, controller) ->
     expected = [protocol.razer_frame(f) for f in take(effects.make_effect("candy_cane", 6, [R, W], 2), 4)]
     assert sent[3:7] == expected, "one frame per step, in order"
 
-    # A new effect replaces the old one without leaving streaming mode.
+    # A new effect replaces the old one. It asks for streaming mode again, in case the lights
+    # left it.
     controller.clear()
     await hass.services.async_call(
         DOMAIN, "stream_effect", {"device_id": dev, "effect": "chase", "speed": 20}, blocking=True
     )
     assert device.effect == "chase"
-    assert protocol.RAZER_ON not in controller.razer_packets()
+    assert protocol.RAZER_ON in controller.razer_packets()
+    assert protocol.RAZER_OFF not in controller.razer_packets()
 
     await hass.services.async_call(DOMAIN, "stream_stop", {"device_id": dev}, blocking=True)
     assert device.effect is None
