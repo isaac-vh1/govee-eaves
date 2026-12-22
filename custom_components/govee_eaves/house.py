@@ -12,8 +12,10 @@ from homeassistant.helpers.storage import Store
 from .const import DOMAIN
 from .groups import parts_of
 
-PIECES = ("straight", "peak", "slope_up", "slope_down", "up", "down", "corner", "gap")
-UNLIT = ("corner", "gap")
+PIECES = ("straight", "peak", "slope_up", "slope_down", "up", "down", "corner", "gap", "string")
+UNLIT = ("corner", "gap", "string")
+SIDES = ("front", "right", "back", "left")
+_PLACE = vol.All(int, vol.Range(min=-250, max=250))
 
 PIECE_SCHEMA = vol.Schema(
     {
@@ -23,6 +25,15 @@ PIECE_SCHEMA = vol.Schema(
         vol.Optional("bulbs", default=0): vol.All(int, vol.Range(min=0, max=255)),
         vol.Optional("angle", default=35): vol.All(vol.Coerce(float), vol.Range(min=5, max=75)),
         vol.Optional("length", default=4): vol.All(vol.Coerce(float), vol.Range(min=1, max=60)),
+        # A corner in 3D: degrees around the outside of the house, or less than 0 for an
+        # inside corner.
+        vol.Optional("bend"): vol.All(int, vol.Range(min=-170, max=170)),
+        # Where another string starts, counted in bulb spacings from the first bulb.
+        vol.Optional("right"): _PLACE,
+        vol.Optional("up"): _PLACE,
+        vol.Optional("back"): _PLACE,
+        vol.Optional("side"): vol.In(SIDES),
+        vol.Optional("to_left"): cv.boolean,  # as seen when facing that side
     }
 )
 HOUSE_SCHEMA = vol.Schema(
@@ -30,6 +41,7 @@ HOUSE_SCHEMA = vol.Schema(
         vol.Required("pieces"): vol.All([PIECE_SCHEMA], vol.Length(min=1, max=60)),
         # Bulb 1 is at the right-hand end, seen from the street.
         vol.Optional("from_right", default=False): cv.boolean,
+        vol.Optional("view", default="flat"): vol.In(("flat", "3d")),
     }
 )
 

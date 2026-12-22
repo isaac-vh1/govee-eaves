@@ -1,6 +1,8 @@
-"""Parts of the run: the pieces of the house, the user's own groups, and groups of groups.
+"""Parts of the run: the pieces of the house, its strings, the user's own groups, and groups
+of groups.
 
-A part is named by a reference: ``piece:<id>`` or ``group:<id>``. Bulbs are numbered from 1.
+A part is named by a reference: ``piece:<id>``, ``string:<id>`` or ``group:<id>``. Bulbs are
+numbered from 1.
 """
 
 from __future__ import annotations
@@ -54,10 +56,29 @@ def _no_circles(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
 GROUPS_SCHEMA = vol.All([GROUP_SCHEMA], vol.Length(max=100), _no_circles)
 
 
+def strings_of(house: dict[str, Any], lights: int) -> dict[str, tuple[str, list[int]]]:
+    """The strings, when there are several. The first can do without a mark of its own."""
+    strings: list[tuple[str, str, list[int]]] = [("start", "", [])]
+    bulb = 1
+    for piece in house["pieces"]:
+        if piece["type"] == "string":
+            strings.append((piece["id"], piece.get("name", ""), []))
+        after = bulb + piece["bulbs"]
+        strings[-1][2].extend(b for b in range(bulb, after) if b <= lights)
+        bulb = after
+    lit = [string for string in strings if string[2]]
+    if len(lit) < 2:
+        return {}
+    return {
+        f"string:{ref}": (name or f"String {number}", bulbs)
+        for number, (ref, name, bulbs) in enumerate(lit, start=1)
+    }
+
+
 def parts_of(
     house: dict[str, Any], groups: Sequence[dict[str, Any]], lights: int
 ) -> dict[str, tuple[str, list[int]]]:
-    """{reference: (name, bulbs)} for every piece with bulbs and every group."""
+    """{reference: (name, bulbs)} for every piece and string with bulbs and every group."""
     found: dict[str, tuple[str, list[int]]] = {}
     lit = [p for p in house["pieces"] if p["bulbs"]]
     totals = Counter(p["type"] for p in lit)
@@ -71,6 +92,7 @@ def parts_of(
         after = first + piece["bulbs"]
         found[f"piece:{piece['id']}"] = (name, [b for b in range(first, after) if b <= lights])
         first = after
+    found |= strings_of(house, lights)
     by_ref = {f"group:{g['id']}": g for g in groups}
 
     def collect(ref: str, seen: frozenset[str]) -> set[int]:

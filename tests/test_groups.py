@@ -214,3 +214,44 @@ async def test_only_with_control(hass, controller, hass_ws_client, hass_read_onl
     assert (await paint(client, entry, [1], color(R)))["error"]["code"] == "unauthorized"
     answer = await ask(client, "save_groups", entry_id=entry.entry_id, groups=[])
     assert answer["error"]["code"] == "unauthorized"
+
+
+def test_strings() -> None:
+    def pieces(*types):
+        return {"pieces": [
+            {"id": f"p{i}", "type": t, "bulbs": 0 if t in ("string", "corner") else 2, "name": n}
+            for i, (t, n) in enumerate(types)
+        ]}
+
+    house = pieces(("straight", ""), ("corner", ""), ("peak", ""), ("string", "Garage"), ("up", ""))
+    group = {"id": "g", "name": "Both", "bulbs": [], "parts": ["string:p3", "piece:p0"]}
+    parts = parts_of(house, [group], 5)
+    assert parts["string:start"] == ("String 1", [1, 2, 3, 4])
+    assert parts["string:p3"] == ("Garage", [5])
+    assert parts["group:g"] == ("Both", [1, 2, 5])
+    # Only one with bulbs: nothing to choose between.
+    alone = parts_of(pieces(("string", "Only"), ("straight", "")), [], 5)
+    assert not any(ref.startswith("string:") for ref in alone)
+
+
+async def test_save_a_3d_house(hass: HomeAssistant, controller, hass_ws_client) -> None:
+    entry = await setup(hass)
+    client = await hass_ws_client(hass)
+    house = {"view": "3d", "pieces": [
+        {"id": "a", "type": "straight", "bulbs": 2},
+        {"id": "b", "type": "corner", "bend": -90},
+        {"id": "c", "type": "string", "name": "Garage", "bulbs": 9, "right": 4, "up": -5,
+         "back": -8, "side": "left", "to_left": True},
+        {"id": "d", "type": "peak", "bulbs": 4},
+    ]}
+    assert (await ask(client, "save_house", entry_id=entry.entry_id, house=house))["success"]
+    saved = (await ask(client, "list"))["result"][0]["house"]
+    assert (saved["view"], saved["pieces"][1]["bend"]) == ("3d", -90)
+    assert (saved["pieces"][2]["bulbs"], saved["pieces"][2]["back"]) == (0, -8)
+    lights = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)[0].id
+    data = {"device_id": lights, "group": "Garage", "rgb_color": "red"}
+    await hass.services.async_call(DOMAIN, "set_lights", data, blocking=True)
+    assert entry.runtime_data.bulb_colors() == [OFF, OFF, R, R, R, R]
+    for wrong in ({"view": "4d"}, {"pieces": [{"type": "string", "right": 999}]}):
+        answer = await ask(client, "save_house", entry_id=entry.entry_id, house={**house, **wrong})
+        assert not answer["success"]

@@ -57,6 +57,14 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 - **Calendar:** see and change what the lights do on every day (next section).
 - **Settings** (the gear, administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. Drag pieces by their dots to reorder them. *Show on my lights* colors each piece on the real lights, so you can match the bulb counts.
 
+### Houses with several sides or strings
+
+In Settings, set *Drawing* to **3D** if your lights go around corners. A *House corner* then turns the run to the next side of the house, as an outside or inside corner. Drag the picture sideways, or use its arrows, to walk around the house. The picture on the dashboard card turns too.
+
+If there is more than one string, or a roof in front of or above another, add **New string** where the next one starts. Set where that is, counted in bulb spacings from the start of the first string, and which way it goes. This works in the flat drawing too. Its bulbs count on from the string before it. Each string can be controlled as a part, by its name.
+
+This is about strings on one controller. Lights with their own controller are added as separate lights, with their own picture.
+
 ### Parts, groups and single bulbs
 
 Under *What to change*, pick a piece of your house, a group, or *Pick bulbs*. You can also tap a part in the picture. Colors and animations then change only those bulbs, and the rest stays as it is.

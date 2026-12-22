@@ -9,6 +9,7 @@ const PIECES = {
   down: { label: "Straight down", bulbs: true },
   corner: { label: "House corner" },
   gap: { label: "Gap without lights", length: true },
+  string: { label: "New string", start: true },
 };
 const PIECE_COLORS = ["ff3b30", "34c759", "0a84ff", "ffcc00", "bf5af2", "ff9500", "5ac8fa", "ff2d92"];
 const SWATCHES = [
@@ -21,6 +22,15 @@ const TEMPLATES = {
   "Straight, peak, straight": [["straight", 1], ["peak", 1], ["straight", 1]],
   "Peak, straight, peak": [["peak", 1], ["straight", 1], ["peak", 1]],
 };
+// In 3D: pieces with their share of the bulbs, or what else they need.
+const TEMPLATES_3D = {
+  "Front and one side": [["straight", 3], ["corner"], ["straight", 2]],
+  "All around the house": [["straight", 3], ["corner"], ["straight", 2], ["corner"], ["straight", 3], ["corner"], ["straight", 2]],
+  "Gables on the sides": [["straight", 3], ["corner"], ["peak", 2], ["corner"], ["straight", 3], ["corner"], ["peak", 2]],
+  "Garage in front": [["straight", 3], ["string", 0, { name: "Garage", right: 4, up: -5, back: -8 }], ["peak", 2]],
+};
+const SIDES = [["front", "Front"], ["right", "Right side"], ["back", "Back"], ["left", "Left side"]];
+const BENDS = [[90, "Outside corner"], [-90, "Inside corner"], [45, "Half outside corner"], [-45, "Half inside corner"]];
 // What an own effect can do. The names of the settings that matter for it are in `uses`.
 const KINDS = {
   still: { label: "Stay still", uses: ["width", "gap", "soft", "sparkle"] },
@@ -141,7 +151,9 @@ class ColorWheel {
 function layout(house) {
   let x = 0;
   let y = 0;
-  const parts = [[[0, 0]]]; // roof lines; a gap starts a new one
+  let dir = 1;
+  const start = (back = 0) => Object.assign([[x, y]], { back });
+  let parts = [start()]; // roof lines; a gap or another string starts a new one
   const corners = [];
   const bulbs = [];
   const owner = [];
@@ -149,10 +161,10 @@ function layout(house) {
     const line = () => parts[parts.length - 1];
     const walk = (count, dx, dy) => {
       for (let i = 0; i < count; i++) {
-        bulbs.push([x + dx * (i + 0.5), y + dy * (i + 0.5)]);
+        bulbs.push([x + dir * dx * (i + 0.5), y + dy * (i + 0.5)]);
         owner.push(index);
       }
-      x += dx * count;
+      x += dir * dx * count;
       y += dy * count;
       line().push([x, y]);
     };
@@ -164,7 +176,7 @@ function layout(house) {
     else if (piece.type === "up") walk(n, 0, -1);
     else if (piece.type === "down") walk(n, 0, 1);
     else if (piece.type === "peak") {
-      const [dx, dy, half] = [Math.cos(a), Math.sin(a), n / 2];
+      const [dx, dy, half] = [dir * Math.cos(a), Math.sin(a), n / 2];
       for (let i = 0; i < n; i++) {
         const d = i + 0.5;
         bulbs.push([x + dx * d, y - dy * (d <= half ? d : n - d)]);
@@ -174,18 +186,77 @@ function layout(house) {
       x += dx * n;
       line().push([x, y]);
     } else if (piece.type === "corner") {
-      corners.push([x + 0.5, y]);
-      x += 1;
+      corners.push([x + dir * 0.5, y]);
+      x += dir;
       line().push([x, y]);
     } else if (piece.type === "gap") {
-      x += piece.length || 4;
-      parts.push([[x, y]]);
+      x += dir * (piece.length || 4);
+      parts.push(start(line().back));
+    } else if (piece.type === "string") {
+      [x, y, dir] = [piece.right ?? 0, -(piece.up ?? 0), piece.to_left ? -1 : 1];
+      parts.push(start(piece.back ?? 0));
     }
   });
+  parts = parts.filter((part) => part.length > 1);
+  if (!parts.length) parts = [start()];
+  parts.sort((one, other) => other.back - one.back); // what is in front is drawn last
   if (house.from_right) {
     for (const p of [...parts.flat(), ...corners, ...bulbs]) p[0] = -p[0];
   }
   return { parts, corners, bulbs, owner };
+}
+
+/** The same in space: x to the right, y up, z towards the street. A wall is what is below one
+ *  stretch of lights, with the direction its outside faces. */
+function layout3d(house) {
+  let at = [0, 0, 0];
+  let heading = 0; // 0 goes right along the front, 90 goes back along the right side
+  let hand = 1; // -1 when the string goes the other way around the house
+  const walls = [];
+  const owner = [];
+  house.pieces.forEach((piece, index) => {
+    const n = piece.bulbs || 0;
+    const a = ((piece.angle ?? 35) * Math.PI) / 180;
+    const h = (heading * Math.PI) / 180;
+    const walk = (count, flat, rise) => {
+      if (!count) return;
+      const step = [Math.cos(h) * flat, rise, -Math.sin(h) * flat];
+      const place = (d) => at.map((v, i) => v + step[i] * d);
+      const bulbs = [];
+      // With an odd number, a bulb is right at the top of a peak and counts as going up.
+      for (let d = walk.from ?? 0.5; d <= count; d++) {
+        bulbs.push({ at: place(d), number: owner.length });
+        owner.push(index);
+      }
+      walls.push({ from: at, to: place(count), out: [hand * Math.sin(h), hand * Math.cos(h)], bulbs });
+      at = place(count);
+    };
+    if (piece.type === "straight") walk(n, 1, 0);
+    else if (piece.type === "slope_up") walk(n, Math.cos(a), Math.sin(a));
+    else if (piece.type === "slope_down") walk(n, Math.cos(a), -Math.sin(a));
+    else if (piece.type === "up") walk(n, 0, 1);
+    else if (piece.type === "down") walk(n, 0, -1);
+    else if (piece.type === "peak") {
+      walk(n / 2, Math.cos(a), Math.sin(a));
+      walk.from = n % 2 ? 1 : 0.5;
+      walk(n / 2, Math.cos(a), -Math.sin(a));
+    } else if (piece.type === "corner") heading += hand * (piece.bend ?? 90);
+    else if (piece.type === "gap") {
+      at = [at[0] + Math.cos(h) * (piece.length || 4), at[1], at[2] - Math.sin(h) * (piece.length || 4)];
+    } else if (piece.type === "string") {
+      at = [piece.right ?? 0, piece.up ?? 0, -(piece.back ?? 0)];
+      hand = piece.to_left ? -1 : 1;
+      heading = Math.max(0, SIDES.findIndex(([id]) => id === piece.side)) * 90 + (piece.to_left ? 180 : 0);
+    }
+  });
+  if (house.from_right) {
+    const flip = (p) => [-p[0], ...p.slice(1)];
+    for (const wall of walls) {
+      Object.assign(wall, { from: flip(wall.from), to: flip(wall.to), out: flip(wall.out) });
+      for (const bulb of wall.bulbs) bulb.at = flip(bulb.at);
+    }
+  }
+  return { walls, owner };
 }
 
 /** A dark color still shows the bulb itself, as an unlit one does. */
@@ -195,14 +266,167 @@ function dimmed(hex) {
   return missing ? toHex(rgb(OFF).map((c, i) => Math.min(255, Math.round(color[i] + c * missing)))) : hex;
 }
 
+/** Walls in the order to draw them, seen from direction [x, z]: each after what is behind it. */
+function backToFront(walls, view) {
+  const depth = (p) => p[0] * view[0] + p[2] * view[1];
+  const middle = (w) => (depth(w.from) + depth(w.to)) / 2;
+  // How far a point is in front of the endless plane a wall stands in, seen from the viewer.
+  const ahead = (wall, p) => {
+    const n = [wall.to[2] - wall.from[2], wall.from[0] - wall.to[0]];
+    const size = Math.hypot(...n);
+    if (size < 1e-6) return null; // straight up or down: no plane
+    const sign = Math.sign(n[0] * view[0] + n[1] * view[1]);
+    return (sign * ((p[0] - wall.from[0]) * n[0] + (p[2] - wall.from[2]) * n[1])) / size;
+  };
+  const all = (wall, other, test) => [other.from, other.to].every((p) => {
+    const d = ahead(wall, p);
+    return d !== null && test(d);
+  });
+  const isBehind = (a, b) => all(b, a, (d) => d < 0.01) || all(a, b, (d) => d > -0.01);
+  const sorted = [...walls].sort((a, b) => middle(a) - middle(b));
+  const [done, order] = [new Set(), []];
+  const add = (wall) => {
+    if (done.has(wall)) return;
+    done.add(wall);
+    for (const other of sorted) {
+      if (!done.has(other) && isBehind(other, wall) && !isBehind(wall, other)) add(other);
+    }
+    order.push(wall);
+  };
+  sorted.forEach(add);
+  return order;
+}
+
+// How far every 3D picture is turned, in degrees: 0 is the front, 90 the right side.
+let turned = 25;
+
 /** Draws the house and colors its bulbs. */
 class HouseView {
   constructor(label) {
     this.root = svg("svg", { class: "house", role: "img", "aria-label": label });
     this.dots = [];
+    this.side = el("span", { "aria-live": "polite" });
+    const button = (text, name, step) => el("button", {
+      type: "button", "aria-label": name, title: name,
+      onclick: () => this.turnTo((Math.round(turned / 45) + step) * 45),
+    }, text);
+    this.controls = el("div", { class: "turn", hidden: true },
+      button("‹", "Walk around to the left", -1), this.side, button("›", "Walk around to the right", 1));
+    this.box = el("div", { class: "sky" }, this.root, this.controls);
+    // Dragging sideways walks around the house, unless it is for picking bulbs.
+    let from = null;
+    this.root.addEventListener("pointerdown", (ev) => {
+      this.dragged = false;
+      if (this.shape && !ev.button && !this.root.classList.contains("picking")) from = [ev.clientX, turned];
+    });
+    this.root.addEventListener("pointermove", (ev) => {
+      if (!from) return;
+      const moved = ev.clientX - from[0];
+      if (!this.dragged && Math.abs(moved) < 6) return;
+      if (!this.dragged) this.root.setPointerCapture(ev.pointerId);
+      this.dragged = true;
+      this.turnTo(from[1] - (moved * 180) / this.root.clientWidth);
+    });
+    for (const name of ["pointerup", "pointercancel"]) this.root.addEventListener(name, () => { from = null; });
+  }
+
+  turnTo(degrees) {
+    turned = ((degrees % 360) + 360) % 360;
+    if (this.drawing) return;
+    this.drawing = requestAnimationFrame(() => {
+      this.drawing = null;
+      if (this.shape) this.draw3d();
+    });
   }
 
   setHouse(house) {
+    this.strings = []; // which string each bulb is on
+    let string = 0;
+    for (const piece of house.pieces) {
+      if (piece.type === "string") string++;
+      for (let i = 0; i < piece.bulbs; i++) this.strings.push(string);
+    }
+    this.shape = house.view === "3d" ? layout3d(house) : null;
+    this.controls.hidden = !this.shape;
+    this.root.classList.toggle("space", Boolean(this.shape));
+    if (this.shape) this.draw3d();
+    else this.drawFlat(house);
+  }
+
+  /** Seen from a little above. Walls further away are drawn first, so nearer ones cover them;
+   *  they let a little through, so lights on the other side can still be found. */
+  draw3d() {
+    const { walls, owner } = this.shape;
+    this.owner = owner;
+    const angle = (turned * Math.PI) / 180;
+    const [sin, cos] = [Math.sin(angle), Math.cos(angle)];
+    const [tiltSin, tiltCos] = [Math.sin(0.3), Math.cos(0.3)];
+    const ends = walls.length ? walls.flatMap((w) => [w.from, w.to]) : [[0, 0, 0]];
+    const range = (i) => [Math.min(...ends.map((p) => p[i])), Math.max(...ends.map((p) => p[i]))];
+    const [[x0, x1], [y0, y1], [z0, z1]] = [range(0), range(1), range(2)];
+    const middle = [(x0 + x1) / 2, (z0 + z1) / 2];
+    // The same size from every side, so the house doesn't jump while turning.
+    const radius = Math.max(7, ...ends.map((p) => Math.hypot(p[0] - middle[0], p[2] - middle[1])));
+    const ground = y0 - Math.max(5, radius * 0.28);
+    const away = (x, z) => x * sin + z * cos; // larger is nearer
+    const project = ([x, y, z]) => {
+      const [dx, dz] = [x - middle[0], z - middle[1]];
+      return [dx * cos - dz * sin, -(y - ground) * tiltCos + away(dx, dz) * tiltSin];
+    };
+    const pad = Math.max(2, radius * 0.08);
+    const top = -(y1 - ground) * tiltCos - radius * tiltSin * 0.6 - pad;
+    const bottom = radius * tiltSin + pad;
+    this.root.setAttribute("viewBox", [-radius - pad, top, 2 * (radius + pad), bottom - top].map((v) => v.toFixed(2)).join(" "));
+
+    const text = (points) => points.map((p) => project(p).map((v) => v.toFixed(2)).join(",")).join(" ");
+    const down = ([x, , z]) => [x, ground, z];
+    this.dots = Array(owner.length);
+    this.points = Array(owner.length);
+    this.root.replaceChildren(svg("ellipse", {
+      cx: 0, cy: 0, rx: radius + pad * 0.6, ry: (radius + pad * 0.6) * tiltSin, class: "lawn",
+    }));
+    for (const wall of backToFront(walls, [sin, cos])) {
+      const { from, to, bulbs } = wall;
+      const facing = away(...wall.out);
+      const group = svg("g");
+      group.append(svg("polygon", {
+        points: text([from, to, down(to), down(from)]), class: facing > 0 ? "face" : "face behind",
+        style: `--light:${Math.round(12 + 14 * Math.max(0, facing))}%`,
+      }));
+      if (facing > 0.05) {
+        // Windows, at a height every wall has.
+        const span = Math.hypot(to[0] - from[0], to[2] - from[2]);
+        const size = (y0 - ground) * 0.36;
+        const count = Math.floor(span / (size * 3.4));
+        for (let i = 0; i < count; i++) {
+          const spot = (share, y) => [from[0] + (to[0] - from[0]) * share, y, from[2] + (to[2] - from[2]) * share];
+          const [center, half] = [(i + 0.5) / count, size / 2 / span];
+          const [low, high] = [ground + (y0 - ground) * 0.3, ground + (y0 - ground) * 0.68];
+          group.append(svg("polygon", {
+            points: text([spot(center - half, high), spot(center + half, high), spot(center + half, low), spot(center - half, low)]), class: "window",
+          }));
+        }
+      }
+      group.append(svg("polyline", { points: text([from, to]), class: "roof" }));
+      const [glow, core] = [svg("g", { class: "glow" }), svg("g")];
+      for (const { at, number } of bulbs) {
+        const [cx, cy] = project(at);
+        const pair = [svg("circle", { cx, cy: cy + 0.5, r: 0.85 }), svg("circle", { cx, cy: cy + 0.4, r: 0.38 })];
+        glow.append(pair[0]);
+        core.append(pair[1]);
+        this.dots[number] = pair;
+        this.points[number] = [cx, cy, facing > 0 ? 0 : 1.5]; // what faces you is picked first
+      }
+      group.append(glow, core);
+      this.root.append(group);
+    }
+    const step = Math.round(turned / 45) % 8;
+    this.side.textContent = ["Front", "Front right", "Right side", "Back right", "Back", "Back left", "Left side", "Front left"][step];
+    if (this.colors) this.setColors(...this.colors);
+    this.setPicked(this.picked);
+  }
+
+  drawFlat(house) {
     const { parts, corners, bulbs, owner } = layout(house);
     this.owner = owner;
     const all = [...parts.flat(), ...bulbs];
@@ -221,12 +445,7 @@ class HouseView {
     for (const part of parts) {
       const points = [...part, [part[part.length - 1][0], ground], [part[0][0], ground]];
       this.root.append(svg("polygon", { points: points.map((p) => p.join(",")).join(" "), class: "wall" }));
-    }
-    for (const [cx, cy] of corners) {
-      this.root.append(svg("line", { x1: cx, x2: cx, y1: cy, y2: ground, class: "corner" }));
-    }
-    // A few windows so it reads as a house.
-    for (const part of parts) {
+      // A few windows so it reads as a house.
       const left = Math.min(...part.map((p) => p[0]));
       const span = Math.max(...part.map((p) => p[0])) - left;
       const size = wall * 0.36;
@@ -237,9 +456,10 @@ class HouseView {
           x: cx - size / 2, y: maxY + wall * 0.36, width: size, height: size * 1.05, rx: size * 0.08, class: "window",
         }));
       }
-    }
-    for (const part of parts) {
       this.root.append(svg("polyline", { points: part.map((p) => p.join(",")).join(" "), class: "roof" }));
+    }
+    for (const [cx, cy] of corners) {
+      this.root.append(svg("line", { x1: cx, x2: cx, y1: cy, y2: ground, class: "corner" }));
     }
     this.root.append(svg("line", { x1: box[0], x2: box[0] + box[2], y1: ground, y2: ground, class: "ground" }));
     const glow = svg("g", { class: "glow" });
@@ -256,16 +476,18 @@ class HouseView {
 
   /** Put a ring around these bulbs (numbered from 1). */
   setPicked(bulbs) {
+    this.picked = bulbs;
     const picked = new Set(bulbs ?? []);
     this.dots.forEach(([, core], i) => core.classList.toggle("picked", picked.has(i + 1)));
   }
 
   /** The bulb nearest to a tap, or null when the tap is far from every bulb. */
-  bulbAt(ev) {
+  bulbAt(ev, string = null) {
     const at = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(this.root.getScreenCTM().inverse());
     let [best, distance] = [null, 6];
-    this.points.forEach(([x, y], i) => {
-      const d = Math.hypot(x - at.x, y + 0.4 - at.y);
+    this.points.forEach(([x, y, behind = 0], i) => {
+      if (string !== null && this.strings[i] !== string) return;
+      const d = Math.hypot(x - at.x, y + 0.4 - at.y) + behind;
       if (d < distance) [best, distance] = [i + 1, d];
     });
     return best;
@@ -282,7 +504,8 @@ class HouseView {
       onbulb(bulb, true);
     });
     this.root.addEventListener("pointermove", (ev) => {
-      const bulb = last === null ? null : this.bulbAt(ev);
+      // Stay on one string where two cross.
+      const bulb = last === null ? null : this.bulbAt(ev, this.strings[last - 1]);
       if (bulb === null || bulb === last) return;
       const step = bulb > last ? 1 : -1;
       for (let b = last + step; b !== bulb + step; b += step) onbulb(b, false);
@@ -290,13 +513,14 @@ class HouseView {
     });
     for (const name of ["pointerup", "pointercancel"]) this.root.addEventListener(name, () => { last = null; });
     this.root.addEventListener("click", (ev) => {
-      const bulb = sweep() ? null : this.bulbAt(ev);
+      const bulb = sweep() || this.dragged ? null : this.bulbAt(ev);
       if (bulb !== null) onbulb(bulb, true);
     });
   }
 
   /** colors: one hex color per bulb, or null where it isn't known. */
   setColors(colors, brightness = 255) {
+    this.colors = [colors, brightness];
     const strength = 0.35 + (0.65 * brightness) / 255;
     this.dots.forEach(([glow, core], i) => {
       const color = colors[i] ?? null;
@@ -399,7 +623,7 @@ function parseRanges(text, most) {
   return bulbs;
 }
 
-/** What can be controlled by name, the same as groups.py: pieces with bulbs, then groups. */
+/** What can be controlled by name, the same as groups.py: pieces with bulbs, strings, then groups. */
 function partsOf(house, groups, lights) {
   const parts = [];
   const lit = house.pieces.filter((piece) => piece.bulbs);
@@ -413,8 +637,18 @@ function partsOf(house, groups, lights) {
     parts.push({ ref: `piece:${piece.id}`, name: piece.name || (several ? `${label} ${seen[piece.type]}` : label), bulbs });
     first += piece.bulbs;
   }
+  const strings = [{ ref: "string:start", name: "", bulbs: [] }];
+  let next = 1;
+  for (const piece of house.pieces) {
+    if (piece.type === "string") strings.push({ ref: `string:${piece.id}`, name: piece.name ?? "", bulbs: [] });
+    for (const end = next + piece.bulbs; next < end; next++) {
+      if (next <= lights) strings[strings.length - 1].bulbs.push(next);
+    }
+  }
+  const used = strings.filter((string) => string.bulbs.length);
+  if (used.length > 1) parts.push(...used.map((string, i) => ({ ...string, name: string.name || `String ${i + 1}` })));
   const collect = (ref, path) => {
-    const piece = parts.find((p) => p.ref === ref && ref.startsWith("piece:"));
+    const piece = parts.find((p) => p.ref === ref && !ref.startsWith("group:"));
     if (piece) return piece.bulbs;
     const group = path.includes(ref) ? null : groups.find((g) => `group:${g.id}` === ref);
     return group ? [...group.bulbs, ...group.parts.flatMap((part) => collect(part, [...path, ref]))] : [];
@@ -557,6 +791,10 @@ const STYLES = `
   .roof { fill: none; stroke: #c9d0ea; stroke-width: .42; stroke-linejoin: round; stroke-linecap: round; }
   .glow { filter: blur(.4px); }
   .picked { stroke: #fff; stroke-width: .26; }
+  .sky { position: relative; }   .house.space { max-height: 36vh; touch-action: pan-y; cursor: grab; } .lawn { fill: #141a35; }
+  .face { fill: hsl(228 35% var(--light)); fill-opacity: .86; } .behind { fill-opacity: .7; }
+  .turn { position: absolute; bottom: 4px; left: 0; right: 0; display: flex; justify-content: center; align-items: center; gap: 8px; color: #dfe4f7; font-size: 13px; pointer-events: none; }
+  .turn button { pointer-events: auto; min-height: 32px; padding: 0 12px; font-size: 20px; line-height: 1; border-color: transparent; background: rgba(16,22,46,.6); } .turn span { min-width: 74px; text-align: center; }
   .house.picking { touch-action: none; cursor: pointer; }
   button, input, select { font: inherit; color: inherit; }
   button { cursor: pointer; border: 1px solid var(--divider-color); background: transparent; border-radius: 18px; min-height: 36px; padding: 6px 14px; }
@@ -837,7 +1075,7 @@ class EavesPanel extends EavesBase {
     this.favoriteBox = el("section", {}, el("h2", {}, "Favorites"), this.favorites);
     this.main.append(
       el("section", { class: "stage" },
-        el("div", { class: "sky" }, this.view.root),
+        this.view.box,
         el("div", { class: "row bar", "aria-live": "polite" }, this.status, this.cancel, this.go)),
       this.scopeBox,
       el("section", {}, this.basics(),
@@ -1068,7 +1306,7 @@ class EavesPanel extends EavesBase {
       },
     },
     el("h2", {}, given ? "Change effect" : "New effect"), name,
-    el("div", { class: "sky part effect-view" }, view.root),
+    el("div", { class: "part effect-view" }, view.box),
     given ? null : el("h3", {}, "Start from"),
     given ? null : el("div", { class: "chips" }, ...Object.entries(STARTS).map(([label, start]) => el("button", {
       type: "button",
@@ -1220,13 +1458,20 @@ class EavesPanel extends EavesBase {
     this.labelCheck();
     this.main.append(
       el("section", { class: "stage" },
-        el("div", { class: "sky" }, this.view.root),
+        this.view.box,
         el("div", { class: "row bar" }, this.placed, this.undo, this.check, this.saveButton),
         el("p", { class: "muted under" }, "Show on my lights colors each piece on the real lights as it is here, so you can see which bulbs belong to it.")),
-      el("section", {}, el("h2", {}, "Start from a shape"),
-        el("p", { class: "muted" }, "This replaces the pieces below. Bulbs are shared out evenly, then you can adjust them."),
-        el("div", { class: "chips" }, ...Object.entries(TEMPLATES).map(([name, shape]) =>
-          el("button", { onclick: () => this.useTemplate(shape) }, name)))),
+      el("section", {}, el("h2", {}, "Drawing"),
+        choice("Drawing", [["flat", "Flat"], ["3d", "3D"]], this.draft.view ?? "flat", (id) => {
+          this.draft.view = id;
+          this.edited();
+          this.listPieces();
+          this.listTemplates();
+        }),
+        el("p", { class: "muted under-chips" }, "Flat shows everything side by side. 3D goes around corners: drag the picture sideways to walk around the house."),
+        el("h3", {}, "Start from a shape"),
+        el("p", { class: "muted" }, "This replaces the pieces below. Bulbs are shared out, then you can adjust them. Groups and calendar rules lose pieces that the new shape doesn't have."),
+        this.templates = el("div", { class: "chips" })),
       el("section", {}, el("h2", {}, "Pieces, in order from bulb 1"),
         el("p", { class: "muted" }, "Drag a piece by its dots to move it."),
         el("label", { class: "row check" }, el("input", {
@@ -1234,12 +1479,21 @@ class EavesPanel extends EavesBase {
           onchange: (ev) => { this.draft.from_right = ev.target.checked; this.edited(); },
         }), "Bulb 1 is on the right, seen from the street"),
         this.pieces,
+        el("p", { class: "muted" }, "Is there more than one string, or does a part hang in front of or above another? Add a New string where the next one starts, and say where that is. Its bulbs count on from the string before it."),
         el("div", { class: "chips" }, ...Object.entries(PIECES).map(([type, info]) =>
           el("button", { onclick: () => this.addPiece(type) }, `+ ${info.label}`)))),
       this.groupBox = el("section"),
     );
+    this.listTemplates();
     this.listPieces();
     this.listGroups();
+  }
+
+  get solid() { return this.draft.view === "3d"; }
+
+  listTemplates() {
+    this.templates.replaceChildren(...Object.entries(this.solid ? TEMPLATES_3D : TEMPLATES).map(([name, shape]) =>
+      el("button", { onclick: () => this.useTemplate(shape) }, name)));
   }
 
   listGroups() {
@@ -1313,7 +1567,7 @@ class EavesPanel extends EavesBase {
       },
     },
     el("h2", {}, isNew ? "New group" : "Edit group"), name,
-    el("div", { class: "sky part" }, view.root),
+    el("div", { class: "part" }, view.box),
     el("p", { class: "muted under-chips" }, "Tap bulbs to add or remove them, or drag along them."),
     el("div", { class: "part" }, el("label", { class: "field" }, "Bulbs", ranges)),
     el("h3", {}, "Also include"),
@@ -1372,23 +1626,27 @@ class EavesPanel extends EavesBase {
     this.pieces.replaceChildren(...list.map((piece, i) => {
       const info = PIECES[piece.type];
       const number = (label, key, min, max) => el("label", { class: "field" }, label, el("input", {
-        type: "number", min, max, value: piece[key],
+        type: "number", min, max, value: piece[key] ?? 0,
         oninput: (ev) => {
           const value = Math.round(Number(ev.target.value));
-          if (ev.target.value === "" || value < min || value > max) return;
+          if (Number.isNaN(value) || ev.target.value === "" || value < min || value > max) return;
           piece[key] = value;
           this.edited();
         },
-        onchange: (ev) => { ev.target.value = piece[key]; },
+        onchange: (ev) => { ev.target.value = piece[key] ?? 0; },
       }));
-      return el("li", {},
+      const pick = (label, key, options, normal) => el("select", {
+        "aria-label": label,
+        onchange: (ev) => { piece[key] = options[ev.target.selectedIndex][0]; this.edited(); },
+      }, ...options.map(([id, text]) => el("option", { selected: id === (piece[key] ?? normal) }, text)));
+      return el("li", { class: info.start ? "string" : "" },
         dragHandle(info.label, (from, to) => {
           this.draft.pieces = moved(list, from, to);
           this.edited();
           this.listPieces();
         }),
         el("span", { class: "dot", style: colors[i] ? `background:#${colors[i]}` : "" }),
-        el("div", { class: "grow" }, el("strong", {}, info.label), info.bulbs ? el("input", {
+        el("div", { class: "grow" }, el("strong", {}, info.label), info.bulbs || info.start ? el("input", {
           type: "text", maxLength: 60, value: piece.name ?? "", placeholder: "Name (optional)", "aria-label": `Name of ${info.label}`,
           oninput: (ev) => { piece.name = ev.target.value.trim(); this.edited(); },
         }) : null),
@@ -1399,6 +1657,13 @@ class EavesPanel extends EavesBase {
         }, "Fit the rest") : null,
         info.angle ? number("Angle°", "angle", 5, 75) : null,
         info.length ? number("Size", "length", 1, 60) : null,
+        piece.type === "corner" && this.solid ? pick("Kind of corner", "bend", BENDS, 90) : null,
+        info.start ? el("div", { class: "row place" },
+          number("Right", "right", -250, 250), number("Up", "up", -250, 250),
+          number("Back", "back", -250, 250),
+          this.solid ? pick("Side of the house", "side", SIDES, "front") : null,
+          pick("Direction", "to_left", [[false, "Goes to the right"], [true, "Goes to the left"]], false),
+          el("p", { class: "muted" }, "Where it starts, seen from where the first string starts and counted in bulb spacings. Less than 0 is left, lower or closer to the street.")) : null,
         el("span", { class: "tools" },
           el("button", {
             "aria-label": `Remove ${info.label}`, disabled: list.length === 1,
@@ -1410,17 +1675,28 @@ class EavesPanel extends EavesBase {
 
   addPiece(type) {
     const bulbs = PIECES[type].bulbs ? Math.max(0, this.left) : 0;
-    this.draft.pieces.push({ id: newId(), type, bulbs, angle: 35, length: 4 });
+    const start = type === "string" ? { right: 0, up: 8, back: 0, side: "front", to_left: false } : {};
+    this.draft.pieces.push({ id: newId(), type, bulbs, angle: 35, length: 4, ...start });
     this.edited();
     this.listPieces();
   }
 
   useTemplate(shape) {
-    const each = Math.floor(this.light.lights / shape.length);
-    this.draft.pieces = shape.map(([type], i) => ({
-      id: newId(), type, angle: 35, length: 4,
-      bulbs: i === shape.length - 1 ? this.light.lights - each * (shape.length - 1) : each,
-    }));
+    const total = shape.reduce((sum, [, share]) => sum + (share ?? 0), 0);
+    let left = this.light.lights;
+    const last = shape.length - 1; // always has bulbs
+    // The first peak stays the same peak, and so on, for groups and the calendar.
+    const old = [...this.draft.pieces];
+    const same = (type) => {
+      const i = old.findIndex((piece) => piece.type === type);
+      const [piece] = i < 0 ? [] : old.splice(i, 1);
+      return piece ? { id: piece.id, name: piece.name ?? "" } : { id: newId() };
+    };
+    this.draft.pieces = shape.map(([type, share = 0, more = {}], i) => {
+      const bulbs = i === last ? left : Math.floor((this.light.lights * share) / total);
+      left -= bulbs;
+      return { ...same(type), type, bulbs, angle: 35, length: 4, ...more };
+    });
     this.edited();
     this.listPieces();
   }
@@ -1752,7 +2028,7 @@ class EavesPanel extends EavesBase {
     }, "+ Something else on a part"));
     listParts();
     return {
-      show, picture: el("div", { class: "sky" }, view.root),
+      show, picture: view.box,
       fields: el("div", { class: "part" }, colorBox, effect, level, partBox, sceneNote), stop: () => player.stop(),
     };
   }
@@ -2025,6 +2301,7 @@ const PANEL_STYLES = `
   .darken { margin-top: 12px; } .under-chips { margin: 12px 0 0; } .ranges { width: 180px !important; }
   .partrow { border-top: 1px solid var(--divider-color); padding: 12px 0; } .partrow .colors { margin: 12px 0 0; }
   .pieces input[type=text] { display: block; margin-top: 6px; max-width: 260px; }
+  .place { flex-basis: 100%; padding-left: 36px; } .place p { flex-basis: 100%; margin: 0; } .pieces .string { border-top: 2px solid var(--primary-color); }
   .gear { font-size: 22px; line-height: 1; padding: 4px 12px; }
   .under { margin: 4px 8px 4px; } .last { margin-bottom: 0; }
   h2.grow { margin: 0; } .grow { flex: 1; min-width: 0; }
@@ -2101,7 +2378,7 @@ class EavesCard extends EavesBase {
           history.pushState(null, "", "/govee-eaves");
           window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
         },
-      }, el("div", { class: "sky" }, this.view.root)) : "",
+      }, this.view.box) : "",
       this.basics(), this.chips,
     );
     this.update();
