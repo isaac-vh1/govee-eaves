@@ -21,6 +21,24 @@ const TEMPLATES = {
   "Straight, peak, straight": [["straight", 1], ["peak", 1], ["straight", 1]],
   "Peak, straight, peak": [["peak", 1], ["straight", 1], ["peak", 1]],
 };
+// What an own effect can do. The names of the settings that matter for it are in `uses`.
+const KINDS = {
+  still: { label: "Stay still", uses: ["width", "gap", "soft", "sparkle"] },
+  scroll: { label: "Move", uses: ["width", "gap", "soft", "speed", "direction", "sparkle"] },
+  wipe: { label: "Fill up", uses: ["speed", "direction", "sparkle"] },
+  twinkle: { label: "Twinkle", uses: ["speed"] },
+  fade: { label: "Fade between colors", uses: ["speed", "sparkle"] },
+  breathe: { label: "Breathe", uses: ["width", "gap", "soft", "speed", "sparkle"] },
+};
+const DIRECTIONS = [["forward", "From bulb 1"], ["back", "To bulb 1"], ["out", "From the middle"], ["in", "To the middle"], ["bounce", "Back and forth"]];
+const STARTS = {
+  Stripes: { kind: "scroll", colors: ["ff0000", "ffffff"], width: 3 },
+  Comet: { kind: "scroll", colors: ["0060ff"], width: 10, gap: 14, soft: true, speed: 9 },
+  Rainbow: { kind: "scroll", colors: ["ff0000", "ff9000", "ffff00", "00ff00", "0040ff", "a000ff"], width: 8, soft: true },
+  Snowfall: { kind: "twinkle", colors: ["001030", "ffffff"], speed: 4 },
+  Embers: { kind: "twinkle", colors: ["601000", "ff5000", "ffa000"], speed: 6 },
+  "Slow fade": { kind: "fade", colors: ["ff0000", "00ff00", "0000ff"], speed: 3 },
+};
 const OFF = "3a4060";
 const UNKNOWN = "8a91b0";
 const SVG = "http://www.w3.org/2000/svg";
@@ -170,6 +188,13 @@ function layout(house) {
   return { parts, corners, bulbs, owner };
 }
 
+/** A dark color still shows the bulb itself, as an unlit one does. */
+function dimmed(hex) {
+  const color = rgb(hex);
+  const missing = 1 - Math.max(...color) / 255;
+  return missing ? toHex(rgb(OFF).map((c, i) => Math.min(255, Math.round(color[i] + c * missing)))) : hex;
+}
+
 /** Draws the house and colors its bulbs. */
 class HouseView {
   constructor(label) {
@@ -276,7 +301,7 @@ class HouseView {
     this.dots.forEach(([glow, core], i) => {
       const color = colors[i] ?? null;
       const lit = color !== null && color !== "000000";
-      core.setAttribute("fill", `#${lit ? color : color === null ? UNKNOWN : OFF}`);
+      core.setAttribute("fill", `#${lit ? dimmed(color) : color === null ? UNKNOWN : OFF}`);
       core.setAttribute("opacity", lit ? strength : 0.8);
       glow.setAttribute("fill", lit ? `#${color}` : "none");
       glow.setAttribute("opacity", strength * 0.45);
@@ -307,11 +332,11 @@ class Player {
     return this.playing;
   }
 
-  async frames(effect, count) {
-    const name = `${count}:${effect}`;
+  async frames(effect, count, design) {
+    const name = `${count}:${design ? JSON.stringify(design) : effect}`;
     if (!this.cache.has(name)) {
       if (this.cache.size > 12) this.cache.delete(this.cache.keys().next().value);
-      this.cache.set(name, this.ask("preview", { effect, count }).catch(() => ({})));
+      this.cache.set(name, this.ask("preview", design ? { design, count } : { effect, count }).catch(() => ({})));
     }
     return this.cache.get(name);
   }
@@ -321,9 +346,9 @@ class Player {
     const ready = await Promise.all(layers.map(async (layer) => {
       if (layer.colors) return layer;
       const bulbs = layer.bulbs ?? Array.from({ length: total }, (_, i) => i + 1);
-      const { type, rgb: color, effect } = layer.look;
+      const { type, rgb: color, effect, design } = layer.look;
       if (type !== "effect") return { bulbs, color: type === "off" ? "000000" : toHex(color) };
-      return { bulbs, ...(await this.frames(effect, Math.max(1, bulbs.length))) };
+      return { bulbs, ...(await this.frames(effect, Math.max(1, bulbs.length), design)) };
     }));
     if (this.key !== key) return false;
     if (ready.some((layer) => !layer.colors && !layer.color && !layer.frames)) return false;
@@ -823,7 +848,8 @@ class EavesPanel extends EavesBase {
               onclick: () => this.color(rgb(hex)),
             }))), this.darken = el("button", { class: "darken", onclick: () => this.paint({ type: "off" }) })))),
       this.favoriteBox,
-      el("section", {}, el("h2", {}, "Animations"),
+      el("section", {}, el("div", { class: "row" }, el("h2", { class: "grow" }, "Animations"),
+        this._hass.user?.is_admin ? el("button", { onclick: () => this.editEffect() }, "Make your own") : null),
         el("p", { class: "muted" }, "Pick an animation or scene to see it on your house first."), this.animations),
       this.wholeOnly = el("section", {}, el("p", { class: "muted last" }, "Govee scenes always cover the whole house. Pick Whole house above to use them.")),
       this.sceneBox = el("section", {}, el("div", { class: "row" }, el("h2", { class: "grow" }, "Govee scenes"), this.search),
@@ -923,12 +949,156 @@ class EavesPanel extends EavesBase {
   chip(name) {
     const starred = this.light.favorites.includes(name);
     const playing = this.nowPlaying() === name;
+    const own = this._hass.user?.is_admin && this.light.own.find((e) => e.name === name);
     return el("span", { class: `chip${playing || this.picked === name ? " on" : ""}` },
       el("button", { class: "name", "aria-pressed": String(playing), onclick: () => this.pick(name) }, name),
+      own ? el("button", { class: "star", "aria-label": `Change ${name}`, title: "Change", onclick: () => this.editEffect(own) }, "✎") : null,
       el("button", {
         class: "star", "aria-pressed": String(starred), "aria-label": `Favorite ${name}`,
         onclick: () => this.star(name),
       }, starred ? "★" : "☆"));
+  }
+
+  /** Make an own effect or change one, with a picture of it that moves along. */
+  editEffect(given = null) {
+    const { light } = this;
+    const effect = structuredClone(given ?? {
+      id: newId(), name: "", kind: "scroll", colors: [[255, 0, 0], [255, 255, 255]],
+      width: 3, gap: 0, speed: 5, direction: "forward", soft: false, sparkle: 0,
+    });
+    const view = new HouseView("How the effect looks on your house");
+    view.setHouse(light.house);
+    const player = new Player(view, (type, data) => this.ask(type, { entry_id: light.entry_id, ...data }));
+    let wait;
+    const draw = (soon = false) => {
+      clearTimeout(wait);
+      // The name doesn't matter for the picture, and an empty one isn't accepted.
+      const show = () => player.play([{ bulbs: null, look: { type: "effect", design: { ...structuredClone(effect), name: "Preview" } } }]);
+      if (soon) wait = setTimeout(show, 150);
+      else show();
+    };
+    let picked = 0;
+    const wheel = new ColorWheel(async (color) => { effect.colors[picked] = color; listColors(); draw(); });
+    const colorRow = el("div", { class: "row" });
+    const pickColor = (index) => {
+      picked = index;
+      wheel.set(...toHs(effect.colors[picked]));
+      listColors();
+    };
+    const listColors = () => colorRow.replaceChildren(...[
+      ...effect.colors.map((color, i) => el("button", {
+        type: "button", class: "swatch", "aria-pressed": String(i === picked), "aria-label": `Color ${i + 1}`,
+        style: `background:rgb(${color})`, onclick: () => pickColor(i),
+      })),
+      effect.colors.length < 12 ? el("button", {
+        type: "button", class: "swatch add", "aria-label": "Add a color",
+        onclick: () => { effect.colors.push([...effect.colors[picked]]); pickColor(effect.colors.length - 1); draw(); },
+      }, "+") : null,
+      effect.colors.length > 1 ? el("button", {
+        type: "button",
+        onclick: () => { effect.colors.splice(picked, 1); pickColor(Math.max(0, picked - 1)); draw(); },
+      }, "Remove this color") : null,
+    ].filter(Boolean));
+    const presets = el("div", { class: "row" }, ...[...SWATCHES, ["Off", "000000"]].map(([label, hex]) => el("button", {
+      type: "button", class: "swatch", title: label, "aria-label": label, style: `background:#${hex}`,
+      onclick: () => { effect.colors[picked] = rgb(hex); pickColor(picked); draw(); },
+    })));
+
+    const settings = el("div");
+    const listSettings = () => {
+      const { uses } = KINDS[effect.kind];
+      const slider = (key, label, min, max, text = (v) => v) => {
+        const shown = el("span", { class: "muted amount" }, text(effect[key]));
+        return el("label", { class: "row" }, el("span", { class: "setting" }, label), el("div", { class: "grow" }, el("input", {
+          type: "range", min, max, value: effect[key], "aria-label": label,
+          oninput: (ev) => { effect[key] = Number(ev.target.value); shown.textContent = text(effect[key]); draw(true); },
+          onchange: () => { if (key === "gap") listSettings(); },
+        })), shown);
+      };
+      const bulbs = (v) => `${v} ${v === 1 ? "bulb" : "bulbs"}`;
+      // One block that goes back and forth has no next one to keep a distance from.
+      const bounce = effect.kind === "scroll" && effect.direction === "bounce";
+      const directions = DIRECTIONS.filter(([id]) => id !== "bounce" || effect.kind === "scroll");
+      if (!directions.some(([id]) => id === effect.direction)) effect.direction = "forward";
+      settings.replaceChildren(...[
+        uses.includes("direction") ? choice("Direction", directions, effect.direction, (id) => { effect.direction = id; listSettings(); draw(); }) : null,
+        uses.includes("speed") ? slider("speed", "Speed", 1, 10) : null,
+        uses.includes("width") ? slider("width", "Each color", 1, 60, bulbs) : null,
+        uses.includes("gap") && !bounce ? slider("gap", "Dark between", 0, 60, bulbs) : null,
+        uses.includes("sparkle") ? slider("sparkle", "Sparkles", 0, 100, (v) => (v ? `${v}%` : "None")) : null,
+        uses.includes("soft") ? el("label", { class: "row check part" }, el("input", {
+          type: "checkbox", checked: effect.soft, onchange: (ev) => { effect.soft = ev.target.checked; draw(); },
+        }), effect.gap || bounce ? "Fading tail" : "Blend the colors into each other") : null,
+      ].filter(Boolean));
+    };
+    const kindBox = el("div");
+    const listKinds = () => kindBox.replaceChildren(choice("Movement", Object.entries(KINDS).map(([id, k]) => [id, k.label]), effect.kind,
+      (id) => { effect.kind = id; listSettings(); draw(); }));
+
+    const name = el("input", { type: "text", maxLength: 60, value: effect.name, "aria-label": "Name", placeholder: "Name, for example: Team colors" });
+    const problem = el("p", { class: "problem", role: "alert", hidden: true });
+    const save = el("button", { class: "main" }, "Save");
+    const fail = (text) => { problem.textContent = text; problem.hidden = !text; };
+    const finish = async (request, done) => {
+      save.disabled = true;
+      try {
+        light.favorites = (await request()).favorites;
+        // What the page knows, without loading everything again.
+        const own = light.own.map((e) => e.name);
+        done();
+        light.animations = [...light.animations.filter((n) => !own.includes(n)), ...light.own.map((e) => e.name)];
+        this.plan = null;
+        dialog.close();
+        this.build();
+      } catch (err) {
+        fail(err.message);
+      }
+      save.disabled = false;
+    };
+    const form = el("form", {
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        effect.name = name.value.trim();
+        if (!effect.name) return fail("Give the effect a name.");
+        await finish(() => this.ask("save_effect", { entry_id: light.entry_id, effect }), () => {
+          light.own = given ? light.own.map((e) => (e.id === effect.id ? effect : e)) : [...light.own, effect];
+        });
+        // Ready to turn on, unless it is what the lights show already.
+        if (!dialog.isConnected && this.nowPlaying() !== effect.name) this.pick(effect.name);
+      },
+    },
+    el("h2", {}, given ? "Change effect" : "New effect"), name,
+    el("div", { class: "sky part effect-view" }, view.root),
+    given ? null : el("h3", {}, "Start from"),
+    given ? null : el("div", { class: "chips" }, ...Object.entries(STARTS).map(([label, start]) => el("button", {
+      type: "button",
+      onclick: () => {
+        Object.assign(effect, { width: 3, gap: 0, speed: 5, direction: "forward", soft: false, sparkle: 0 }, start, { colors: start.colors.map(rgb) });
+        if (!name.value.trim() || STARTS[name.value]) name.value = label;
+        pickColor(0);
+        listKinds();
+        listSettings();
+        draw();
+      },
+    }, label))),
+    el("h3", {}, "Colors"), colorRow,
+    el("div", { class: "colors small part" }, wheel.root, presets),
+    el("h3", {}, "Movement"), kindBox, settings, problem,
+    el("div", { class: "row actions" },
+      given ? el("button", {
+        type: "button",
+        onclick: () => finish(() => this.ask("delete_effect", { entry_id: light.entry_id, effect_id: effect.id }), () => {
+          light.own = light.own.filter((e) => e.id !== effect.id);
+          this.picked = null;
+        }),
+      }, "Delete") : null,
+      el("span", { class: "grow" }),
+      el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
+    const dialog = this.openDialog("Effect", () => { clearTimeout(wait); player.stop(); }, form);
+    pickColor(0);
+    listKinds();
+    listSettings();
+    draw();
   }
 
   listEffects() {
@@ -1837,6 +2007,9 @@ const PANEL_STYLES = `
     background: radial-gradient(closest-side, #fff, transparent), conic-gradient(from 90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); }
   .wheel:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 4px; }
   .dot-mark { position: absolute; width: 28px; height: 28px; margin: -14px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 0 4px rgba(0,0,0,.7); pointer-events: none; }
+  .swatch[aria-pressed=true] { outline: 3px solid var(--primary-color); outline-offset: 2px; } .add { font-size: 20px; }
+  .setting { width: 96px; } .amount { width: 64px; text-align: right; } .choice + .row { margin-top: 12px; } div + div > .choice:first-child { margin-top: 12px; }
+  .effect-view { position: sticky; top: -4px; z-index: 1; }
   .swatch { width: 40px; height: 40px; border-radius: 50%; padding: 0; }
   input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--primary-color); }
   .pieces { list-style: none; margin: 12px 0; padding: 0; }

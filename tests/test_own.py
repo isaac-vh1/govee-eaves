@@ -1,0 +1,183 @@
+"""The user's own effects: drawing them, saving them, and using them everywhere."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import device_registry as dr
+
+from custom_components.govee_eaves import mix, own
+from custom_components.govee_eaves.const import DOMAIN
+from custom_components.govee_eaves.panel import CALENDARS
+
+from .test_groups import paint
+from .test_main_light import MAIN, setup, turn
+from .test_panel import ask
+
+R, G, B, W, OFF = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255), (0, 0, 0)
+
+
+def make(kind="scroll", colors=(R, G), name="Mine", **more):
+    return own.EFFECT_SCHEMA(
+        {"id": "e1", "name": name, "kind": kind, "colors": [list(c) for c in colors], **more}
+    )
+
+
+def test_pattern_and_directions() -> None:
+    still = own.drawing(make("still", width=2, gap=1), 7)
+    assert still(0) == still(5) == [R, R, OFF, G, G, OFF, R]
+    one = {"width": 1, "gap": 3, "speed": 2}  # one bulb per second
+    for direction, frames in {
+        "forward": [[R, OFF, OFF], [OFF, R, OFF], [OFF, OFF, R]],
+        "back": [[OFF, OFF, R], [OFF, R, OFF], [R, OFF, OFF]],
+    }.items():
+        draw = own.drawing(make(colors=[R], direction=direction, **one), 3)
+        assert [draw(t) for t in (0, 1, 2)] == frames, direction
+    out = own.drawing(make(colors=[R], direction="out", **one), 6)
+    assert [out(0), out(2)] == [[OFF, OFF, R, R, OFF, OFF], [R, OFF, OFF, OFF, OFF, R]]
+    inward = own.drawing(make(colors=[R], direction="in", **one), 6)
+    assert inward(0) == out(2)
+    bounce = own.drawing(make(direction="bounce", width=1, speed=2), 3)
+    assert [bounce(t) for t in range(5)] == [
+        [R, OFF, OFF], [OFF, R, OFF], [OFF, OFF, G], [OFF, G, OFF], [R, OFF, OFF],
+    ]
+
+
+def test_other_movements() -> None:
+    wipe = own.drawing(make("wipe", speed=2), 4)  # two bulbs per second
+    assert [wipe(0), wipe(1), wipe(2)] == [[R, G, G, G], [R, R, R, G], [G, R, R, R]]
+    fade = own.drawing(make("fade", speed=8), 2)  # one color per second
+    assert [fade(0), fade(1)] == [[R, R], [G, G]]
+    assert fade(0.5)[0] == pytest.approx((128, 128, 0), abs=1)
+    breathe = own.drawing(make("breathe", colors=[R], speed=8), 1)
+    assert breathe(0) == [R]
+    assert breathe(0.5)[0][0] < 40
+    soft = own.drawing(make("still", width=2, soft=True), 4)
+    assert soft(0) == [R, (128, 128, 0), G, (128, 128, 0)]
+    comet = own.drawing(make("still", colors=[R], width=3, gap=3, soft=True), 4)(0)
+    assert [c[0] for c in comet] == [85, 170, 255, 0]
+    twinkle = own.drawing(make("twinkle", colors=[B, W]), 60)
+    assert len({tuple(twinkle(t)) for t in (0, 0.5, 1)}) == 3
+    sparkle = own.drawing(make("still", colors=[R], sparkle=100), 60)(1)
+    assert 5 < sum(c != R for c in sparkle) < 50
+
+
+@pytest.mark.parametrize("kind", own.KINDS)
+@pytest.mark.parametrize("direction", own.DIRECTIONS)
+@pytest.mark.parametrize("count", [1, 2, 72, 255])
+def test_every_choice_gives_valid_frames(kind, direction, count) -> None:
+    for more in ({}, {"soft": True, "gap": 60, "width": 60, "sparkle": 50}):
+        for speed in (1, 10):
+            interval, frames = own.preview(
+                make(kind, direction=direction, speed=speed, **more), count
+            )
+            assert 0.05 <= interval <= 1
+            assert 1 <= len(frames) <= own.MAX_PREVIEW
+            for frame in frames[:: max(1, len(frames) // 8)]:
+                assert len(frame) == count
+                assert all(0 <= v <= 255 and type(v) is int for c in frame for v in c)
+
+
+def test_a_preview_repeats_smoothly() -> None:
+    effect = make(width=3, speed=7)
+    interval, frames = own.preview(effect, 20)
+    assert own.drawing(effect, 20)(interval * len(frames)) == frames[0]
+
+
+def test_next_to_a_built_in_animation() -> None:
+    """Each keeps its own speed."""
+    layers = [
+        mix.layer([1, 2, 3], {"type": "effect", "effect": "Chase"}),
+        mix.layer([4, 5, 6], {"type": "effect", "effect": "Mine"},
+                  {"Mine": make(colors=[B], width=1, gap=2, speed=8)}),
+    ]
+    assert mix.interval(layers) == 0.1
+    steps = mix.frames(layers, 6)
+    frames = [next(steps) for _ in range(4)]
+    assert [f[:3].index(R) for f in frames] == [0, 0, 1, 1]
+    assert [f[3:].index(B) for f in frames] == [0, 1, 2, 0]
+
+
+async def save(client, entry, effect):
+    return await ask(client, "save_effect", entry_id=entry.entry_id, effect=effect)
+
+
+async def test_use_everywhere(hass: HomeAssistant, controller, hass_ws_client) -> None:
+    entry = await setup(hass)
+    client, device = await hass_ws_client(hass), entry.runtime_data
+    effect = make("still", width=1)
+    assert (await save(client, entry, effect))["success"]
+    (light,) = (await ask(client, "list"))["result"]
+    assert light["own"] == [effect]
+    assert "Mine" in light["animations"]
+    assert "Mine" in hass.states.get(MAIN).attributes["effect_list"]
+
+    await turn(hass, "turn_on", effect="Mine")
+    assert device.bulb_colors() == [R, G] * 3
+    assert hass.states.get(MAIN).attributes["effect"] == "Mine"
+
+    # A change shows right away, and the name changes everywhere.
+    rule = {"id": "r", "name": "Night", "look": {"type": "effect", "effect": "Mine"}}
+    rules = await ask(client, "save_rules", entry_id=entry.entry_id, rules=[rule])
+    assert rules["success"], rules
+    await ask(client, "save_favorites", entry_id=entry.entry_id, favorites=["Mine", "Chase"])
+    changed = {**effect, "name": "Ours", "colors": [list(B)]}
+    answer = await save(client, entry, changed)
+    assert answer["result"] == {"favorites": ["Ours", "Chase"]}
+    assert device.bulb_colors() == [B] * 6
+    assert hass.states.get(MAIN).attributes["effect"] == "Ours"
+    calendar = hass.data[CALENDARS][entry.entry_id]
+    assert calendar.uses("Ours") == ["Night"]
+
+    # Still there after a restart, on part of the lights and by name in an automation.
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    device = entry.runtime_data
+    assert device.bulb_colors() == [B] * 6
+    lights = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)[0].id
+    await turn(hass, "turn_on", rgb_color=[255, 0, 0])
+    data = {"device_id": lights, "lights": "1-2", "effect": "ours"}
+    await hass.services.async_call(DOMAIN, "set_lights", data, blocking=True)
+    assert device.bulb_colors() == [B, B, R, R, R, R]
+    with pytest.raises(ServiceValidationError, match="Ours"):
+        await hass.services.async_call(
+            DOMAIN, "set_lights", {**data, "effect": "nope"}, blocking=True
+        )
+
+    # Not deleted while the calendar needs it.
+    delete = {"entry_id": entry.entry_id, "effect_id": "e1"}
+    assert "Night" in (await ask(client, "delete_effect", **delete))["error"]["message"]
+    await ask(client, "save_rules", entry_id=entry.entry_id, rules=[])
+    assert (await ask(client, "delete_effect", **delete))["result"] == {"favorites": ["Chase"]}
+    assert "Ours" not in device.animations
+
+
+async def test_names_and_preview(hass: HomeAssistant, controller, hass_ws_client) -> None:
+    entry = await setup(hass)
+    client = await hass_ws_client(hass)
+    for name in ("Chase", "chase", "Rainbow", "Off"):
+        assert "taken" in (await save(client, entry, make(name=name)))["error"]["message"]
+    await save(client, entry, make())
+    assert not (await save(client, entry, {**make(), "id": "e2"}))["success"]
+    design = make("still", width=1)
+    answer = await ask(client, "preview", entry_id=entry.entry_id, design=design, count=2)
+    assert answer["result"] == {"interval": 1.0, "frames": [["ff0000", "00ff00"]]}
+    saved = await ask(client, "preview", entry_id=entry.entry_id, effect="Mine")
+    assert len(saved["result"]["frames"]) > 5
+
+
+async def test_a_moving_effect_streams(hass: HomeAssistant, controller, hass_ws_client) -> None:
+    entry = await setup(hass)
+    client, device = await hass_ws_client(hass), entry.runtime_data
+    await save(client, entry, make(width=1, speed=10))
+    await turn(hass, "turn_on", effect="Mine")
+    assert hass.states.get(MAIN).attributes["effect"] == "Mine"
+    controller.clear()
+    await asyncio.sleep(0.55)
+    assert 3 <= len(controller.razer_packets()) <= 8
+    await paint(client, entry, [1], {"type": "off"})
+    assert device.mixed
+    assert hass.states.get(MAIN).attributes["effect"] == "off"

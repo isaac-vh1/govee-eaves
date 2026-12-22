@@ -65,6 +65,12 @@ Every piece of the house can be picked right away, and you can name it in Settin
 
 Home Assistant keeps sending these mixes, and shows them again after it restarts or after the lights were off. Only colors that fit whole segments stay on without Home Assistant. Govee scenes always cover the whole house.
 
+### Your own effects
+
+Next to *Animations*, press *Make your own*. Start from an example or from scratch: pick up to 12 colors, then how they move (stay still, move, fill up, twinkle, fade or breathe), how fast and in which direction. Sparkles and fading tails are optional. The picture moves along while you change things.
+
+After saving, the effect works like any other animation: on the whole house or a part, in the calendar, in the light's effect list, and by name in `govee_eaves.set_lights`. The pencil next to it changes or deletes it. These effects are sent by Home Assistant, so moving ones stop when it does.
+
 ### The calendar
 
 Add **rules**, such as *every day from sunset to 11 PM, warm white*. A rule has:
@@ -106,7 +112,7 @@ action: govee_eaves.set_lights
 data:
   device_id: <your device>
   group: Peak # or lights: "1-8, 12"
-  rgb_color: [255, 0, 0] # or effect: chase
+  rgb_color: [255, 0, 0] # or effect: chase, or the name of your own effect
 ```
 
 **Two segments of each color, only on the garage section:**

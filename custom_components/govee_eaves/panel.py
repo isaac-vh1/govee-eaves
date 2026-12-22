@@ -22,7 +22,7 @@ from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
 
-from . import effects, scene_view
+from . import effects, own, scene_view
 from .const import DOMAIN
 from .device import GoveeEavesDevice
 from .groups import GROUPS_SCHEMA
@@ -74,6 +74,8 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         ws_save_rules,
         ws_save_groups,
         ws_paint,
+        ws_save_effect,
+        ws_delete_effect,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -116,6 +118,7 @@ def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
                 "house": houses.house(entry.entry_id, device.light_count),
                 "favorites": houses.favorites(entry.entry_id),
                 "groups": houses.get(entry.entry_id, "groups", []),
+                "own": list(device.own.values()),
             }
         )
     connection.send_result(msg["id"], result)
@@ -157,7 +160,9 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     {
         vol.Required("type"): "govee_eaves/preview",
         vol.Required("entry_id"): str,
-        vol.Required("effect"): str,
+        vol.Optional("effect", default=""): str,
+        # An own effect that isn't saved yet.
+        vol.Optional("design"): own.EFFECT_SCHEMA,
         # For an animation on part of the run.
         vol.Optional("count"): vol.All(int, vol.Range(min=1, max=255)),
     }
@@ -170,6 +175,12 @@ async def ws_preview(hass: HomeAssistant, connection, msg: dict[str, Any]) -> No
         return
     if (count := msg.get("count") or device.light_count) < 1:
         connection.send_error(msg["id"], websocket_api.ERR_NOT_SUPPORTED, "No bulb count set")
+        return
+    if design := msg.get("design") or device.own.get(msg["effect"]):
+        interval, shown = await hass.async_add_executor_job(own.preview, design, count)
+        connection.send_result(
+            msg["id"], {"interval": interval, "frames": [_hex(frame) for frame in shown]}
+        )
         return
     if scene := device.scenes.get(msg["effect"]):
         drawn = await hass.async_add_executor_job(scene_view.scene_frames, scene, count)
@@ -251,6 +262,8 @@ def _look_colors(device: GoveeEavesDevice, look: dict[str, Any]) -> list[str | N
         return _hex([look["rgb"]])
     if scene := device.scenes.get(look["effect"]):
         return _hex(scene_view.scene_colors(scene))
+    if design := device.own.get(look["effect"]):
+        return _hex(design["colors"][:4])
     key = next((k for k, label in effects.LABELS.items() if label == look["effect"]), None)
     return _hex(effects.DEFAULT_COLORS[key]) if key else []
 
@@ -358,3 +371,75 @@ async def ws_paint(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None
         connection.send_error(msg["id"], websocket_api.ERR_HOME_ASSISTANT_ERROR, str(err))
         return
     connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_effect",
+        vol.Required("entry_id"): str,
+        vol.Required("effect"): own.EFFECT_SCHEMA,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_effect(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Add an own effect or change one, wherever it is used."""
+    if (device := _device(hass, connection, msg)) is None:
+        return
+    entry_id, effect = msg["entry_id"], msg["effect"]
+    mine = list(device.own.values())
+    old = next((e for e in mine if e["id"] == effect["id"]), None)
+    taken = {"off", *effects.EFFECTS, *effects.LABELS.values(), *device.scenes}
+    taken.update(e["name"] for e in mine if e is not old)
+    if effect["name"].lower() in {name.lower() for name in taken}:
+        connection.send_error(
+            msg["id"], websocket_api.ERR_INVALID_FORMAT, f"{effect['name']} is already taken"
+        )
+        return
+    if old is None and len(mine) >= 100:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, "That's too many")
+        return
+    houses = hass.data[HOUSES]
+    mine = [effect if e is old else e for e in mine] if old else [*mine, effect]
+    await houses.async_save(entry_id, "effects", mine)
+    try:
+        await device.async_set_own(mine, changed=effect)
+    except HomeAssistantError:
+        pass  # it is saved; the lights just couldn't be reached
+    if old and old["name"] != effect["name"]:
+        names = [effect["name"] if n == old["name"] else n for n in houses.favorites(entry_id)]
+        await houses.async_save(entry_id, "favorites", names)
+        await hass.data[CALENDARS][entry_id].async_rename_effect(old["name"], effect["name"])
+    connection.send_result(msg["id"], {"favorites": houses.favorites(entry_id)})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/delete_effect",
+        vol.Required("entry_id"): str,
+        vol.Required("effect_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_delete_effect(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    if (device := _device(hass, connection, msg)) is None:
+        return
+    entry_id, houses = msg["entry_id"], hass.data[HOUSES]
+    gone = next((e for e in device.own.values() if e["id"] == msg["effect_id"]), None)
+    if gone is None:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Unknown effect")
+        return
+    if used := hass.data[CALENDARS][entry_id].uses(gone["name"]):
+        connection.send_error(
+            msg["id"],
+            websocket_api.ERR_NOT_ALLOWED,
+            f"The calendar still uses it: {', '.join(dict.fromkeys(used))}",
+        )
+        return
+    mine = [e for e in device.own.values() if e is not gone]
+    await houses.async_save(entry_id, "effects", mine)
+    names = [n for n in houses.favorites(entry_id) if n != gone["name"]]
+    await houses.async_save(entry_id, "favorites", names)
+    await device.async_set_own(mine)
+    connection.send_result(msg["id"], {"favorites": names})

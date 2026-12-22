@@ -9,6 +9,7 @@ days come before every rule.
 from __future__ import annotations
 
 import heapq
+import copy
 import json
 import logging
 import re
@@ -169,6 +170,10 @@ class Slot:
         return json.dumps([self.rule["id"], self.day.isoformat(), self.rule["look"]])
 
 
+def _looks(look: dict[str, Any]) -> list[dict[str, Any]]:
+    return [look, *look.get("parts", [])]
+
+
 def is_off(look: dict[str, Any]) -> bool:
     return look["type"] == "off" and not look.get("parts")
 
@@ -313,6 +318,32 @@ class Calendar:
         await self._houses.async_save(self._entry_id, "rules", kept)
         await self.async_refresh()
 
+    def uses(self, effect: str) -> list[str]:
+        """Names of the rules that show an effect."""
+        return [
+            rule["name"]
+            for rule in self.rules
+            if any(look["effect"] == effect for look in _looks(rule["look"]))
+        ]
+
+    async def async_rename_effect(self, old: str, new: str) -> None:
+        """Keep the rules working. The lights don't change because of it."""
+        if not self.uses(old):
+            return
+        done = self._houses.get(self._entry_id, "calendar_done")
+        current, _ = self.now_and_next()
+        up_to_date = current is not None and current.key == done
+        rules = copy.deepcopy(self.rules)
+        for rule in rules:
+            for look in _looks(rule["look"]):
+                if look["effect"] == old:
+                    look["effect"] = new
+        await self._houses.async_save(self._entry_id, "rules", rules)
+        current, _ = self.now_and_next()
+        if up_to_date and current:
+            await self._houses.async_save(self._entry_id, "calendar_done", current.key)
+        await self.async_refresh()
+
     def plan(self, first: date, last: date) -> list[Slot]:
         return plan(self.rules, first, last, local_moment(self.hass))
 
@@ -369,10 +400,10 @@ class Calendar:
         if look.get("parts") and look["effect"] not in self._device.scenes:
             count = self._device.light_count
             known = self._houses.parts(self._entry_id, count)
-            layers = [mix.layer(range(1, count + 1), look)]
+            layers = [mix.layer(range(1, count + 1), look, self._device.own)]
             for part in look["parts"]:
                 if part["part"] in known:  # it may have been removed since
-                    layers.append(mix.layer(known[part["part"]][1], part))
+                    layers.append(mix.layer(known[part["part"]][1], part, self._device.own))
             if look["type"] == "color":
                 self._device.rgb = tuple(look["rgb"])
             await self._device.async_show_layers(layers)

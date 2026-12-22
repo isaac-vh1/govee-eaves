@@ -105,7 +105,7 @@ class EavesLight(LightEntity, RestoreEntity):
     def effect(self) -> str | None:
         if not self.effect_list:
             return None
-        return self._device.scene or effects.LABELS.get(self._device.effect or "", EFFECT_OFF)
+        return self._device.scene or self._device.animation or EFFECT_OFF
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         name = kwargs.get(ATTR_EFFECT)

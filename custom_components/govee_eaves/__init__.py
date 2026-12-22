@@ -91,6 +91,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
         repeat=int(entry_option(entry, CONF_REPEAT, DEFAULT_REPEAT)),
     )
     device.entry_id = entry.entry_id
+    await device.async_set_own(hass.data[HOUSES].get(entry.entry_id, "effects", []))
     await device.async_start()
     entry.runtime_data = device
     # The device exists even without segment entities, so services can target it.
@@ -125,7 +126,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
         nonlocal scenes_outdated
         await async_update_address(hass, entry, device)
         if sku and scenes_outdated:  # tried again next time if it fails
-            reserved = {EFFECT_OFF, *effects.LABELS.values()}
+            reserved = {EFFECT_OFF, *effects.LABELS.values(), *device.own}
             if new := await scenes.async_download_scenes(hass, sku, reserved):
                 scenes_outdated = False
                 device.set_scenes(new)
@@ -392,7 +393,7 @@ SET_LIGHTS_SCHEMA = vol.All(
             vol.Optional(ATTR_GROUP): cv.string,
             vol.Optional(ATTR_LIGHTS): segment_list,
             vol.Exclusive(ATTR_RGB, "look"): color,
-            vol.Exclusive(ATTR_EFFECT, "look"): vol.In(list(effects.EFFECTS)),
+            vol.Exclusive(ATTR_EFFECT, "look"): cv.string,
             vol.Optional(ATTR_BRIGHTNESS, default=255): BRIGHTNESS,
         }
     ),
@@ -522,7 +523,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     f"Light {min(wrong)} doesn't exist: these lights are set up with {count}"
                 )
             if effect := call.data.get(ATTR_EFFECT):
-                look = {"type": "effect", "effect": effects.LABELS[effect]}
+                names = {name.lower(): name for name in dev.animations}
+                name = effects.LABELS.get(effect) or names.get(effect.strip().lower())
+                if name is None:
+                    raise ServiceValidationError(
+                        f"There is no animation {effect!r}; there are: {', '.join(names.values())}"
+                    )
+                look = {"type": "effect", "effect": name}
             else:
                 rgb = protocol.scale(call.data[ATTR_RGB], call.data[ATTR_BRIGHTNESS])
                 look = {"type": "color", "rgb": rgb}

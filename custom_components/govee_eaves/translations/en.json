@@ -267,7 +267,7 @@
         },
         "effect": {
           "name": "Animation",
-          "description": "An animation for these bulbs, instead of a color."
+          "description": "An animation for these bulbs, instead of a color. You can also type the name of one of your own effects."
         },
         "brightness": {
           "name": "Brightness",

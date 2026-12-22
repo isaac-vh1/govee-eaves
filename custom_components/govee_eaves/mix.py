@@ -2,15 +2,16 @@
 
 A mix is a list of layers, painted in order: ``{"bulbs": [1, 2], "look": {...}}``. A look is
 ``{"type": "off"}``, ``{"type": "color", "rgb": [r, g, b]}`` or
-``{"type": "effect", "effect": "<name of an animation>"}``. Bulbs without a layer are off.
+``{"type": "effect", "effect": "<name of an animation>"}``. One of the user's own effects also
+carries what it is, under ``own``. Bulbs without a layer are off.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
-from . import effects
+from . import effects, own
 from .protocol import RGB, clamp_rgb
 
 Layer = dict[str, Any]
@@ -18,15 +19,19 @@ OFF: RGB = (0, 0, 0)
 KEYS = {label: key for key, label in effects.LABELS.items()}
 
 
-def layer(bulbs: Iterable[int], look: dict[str, Any]) -> Layer:
+def layer(
+    bulbs: Iterable[int], look: dict[str, Any], mine: Mapping[str, own.Effect] | None = None
+) -> Layer:
     """With only what matters about the look. Raises ValueError for an unknown animation."""
     kind = look["type"]
     if kind == "color":
         kept: dict[str, Any] = {"type": kind, "rgb": list(clamp_rgb(look["rgb"]))}
     elif kind == "effect":
-        if look["effect"] not in KEYS:
-            raise ValueError(f"{look['effect']!r} can't be shown on part of the lights")
         kept = {"type": kind, "effect": look["effect"]}
+        if design := (mine or {}).get(look["effect"]):
+            kept["own"] = design
+        elif look["effect"] not in KEYS:
+            raise ValueError(f"{look['effect']!r} can't be shown on part of the lights")
     else:
         kept = {"type": "off"}
     return {"bulbs": list(bulbs), "look": kept}
@@ -48,29 +53,54 @@ def tidy(layers: Sequence[Layer], count: int) -> list[Layer]:
     return kept[::-1]
 
 
+def _moves(look: dict[str, Any]) -> bool:
+    return look["type"] == "effect" and ("own" not in look or own.moves(look["own"]))
+
+
 def moves(layers: Sequence[Layer]) -> bool:
-    return any(item["look"]["type"] == "effect" for item in layers)
+    return any(_moves(item["look"]) for item in layers)
+
+
+def interval(layers: Sequence[Layer]) -> float:
+    """Seconds per frame: own effects are drawn more often, so they move smoothly."""
+    mine = any("own" in item["look"] and _moves(item["look"]) for item in layers)
+    return own.INTERVAL if mine else effects.DEFAULT_INTERVAL
+
+
+def _colors(item: Layer, every: int, seconds: float) -> Callable[[int], Sequence[RGB]]:
+    """What a layer shows at each frame, asked for in order."""
+    look, count = item["look"], len(item["bulbs"])
+    if look["type"] != "effect":
+        plain: list[RGB] = [tuple(look.get("rgb", OFF))] * count  # type: ignore[list-item]
+        return lambda _step: plain
+    if "own" in look:
+        draw = own.drawing(look["own"], count)
+        return lambda step: draw(step * seconds)
+    steps = effects.make_effect(KEYS[look["effect"]], count)
+    shown: Sequence[RGB] = []
+
+    def advance(step: int) -> Sequence[RGB]:
+        nonlocal shown
+        if step % every == 0:
+            shown = next(steps)
+        return shown
+
+    return advance
 
 
 def frames(layers: Sequence[Layer], count: int) -> effects.Frames:
     """Endless frames of the whole run."""
-    running = [
-        effects.make_effect(KEYS[item["look"]["effect"]], len(item["bulbs"]))
-        if item["look"]["type"] == "effect"
-        else None
-        for item in layers
-    ]
+    seconds = interval(layers)
+    every = round(effects.DEFAULT_INTERVAL / seconds)
+    running = [_colors(item, every, seconds) for item in layers]
+    step = 0
     while True:
         frame = [OFF] * count
-        for item, steps in zip(layers, running, strict=True):
-            bulbs = item["bulbs"]
-            if steps:
-                colors: Sequence[RGB] = next(steps)
-            else:
-                colors = [tuple(item["look"].get("rgb", OFF))] * len(bulbs)
-            for bulb, color in zip(bulbs, colors, strict=True):
+        for item, colors in zip(layers, running, strict=True):
+            for bulb, color in zip(item["bulbs"], colors(step), strict=True):
                 frame[bulb - 1] = color
         yield frame
+        step += 1
 
 
 def as_segments(frame: Sequence[RGB], segments: int) -> dict[int, RGB] | None:

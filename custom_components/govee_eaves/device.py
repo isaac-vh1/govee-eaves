@@ -16,6 +16,7 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from . import effects, mix, protocol
+from .own import Effect
 from .const import COALESCE_DELAY, FOLLOW_SETTLE, SEND_GAP, STREAM_EXPIRES, STREAM_KEEPALIVE
 from .scenes import Scene
 
@@ -77,6 +78,7 @@ class GoveeEavesDevice:
         # What the main light showed when Home Assistant last stopped.
         self.effect_before_restart: str | None = None
         self.on_before_restart = False
+        self.own: dict[str, Effect] = {}
         # Different looks on different bulbs (see mix.py), when that is what is showing.
         self.layers: list[mix.Layer] = []
         self.on_layers: Callable[[list[mix.Layer]], None] | None = None
@@ -192,18 +194,41 @@ class GoveeEavesDevice:
 
     @property
     def animations(self) -> list[str]:
-        """Names of the animations. They need a bulb count."""
-        return list(effects.LABELS.values()) if self.light_count else []
+        """Names of the animations, the user's own last. They need a bulb count."""
+        return [*effects.LABELS.values(), *self.own] if self.light_count else []
+
+    @property
+    def animation(self) -> str | None:
+        """The animation the whole run shows."""
+        if self.power and len(self.layers) == 1 and not self.mixed:
+            return self.layers[0]["look"].get("effect")
+        return effects.LABELS.get(self.effect or "")
+
+    async def async_set_own(self, mine: Sequence[Effect], changed: Effect | None = None) -> None:
+        """The user's own effects. If the ``changed`` one is showing, show how it is now."""
+        self.own = {effect["name"]: effect for effect in mine}
+        self._notify()
+        if not changed or not self.power:
+            return
+        layers = [
+            {**item, "look": {"type": "effect", "effect": changed["name"], "own": changed}}
+            if item["look"].get("own", {}).get("id") == changed["id"]
+            else item
+            for item in self.layers
+        ]
+        if layers != self.layers:
+            await self.async_show_layers(layers)
 
     async def async_play(self, name: str) -> None:
         """Start a scene or animation by the name in the main light's effect list."""
         if name in self.scenes:
             await self.async_play_scene(name)
             return
-        if name not in mix.KEYS:
+        if name not in self.animations and name not in mix.KEYS:
             raise ServiceValidationError(f"These lights have no effect called {name!r}")
         everything = range(1, self.check_stream() + 1)
-        await self.async_show_layers([mix.layer(everything, {"type": "effect", "effect": name})])
+        look = {"type": "effect", "effect": name}
+        await self.async_show_layers([mix.layer(everything, look, self.own)])
 
     # --- different looks on different bulbs ------------------------------------------------
 
@@ -230,8 +255,8 @@ class GoveeEavesDevice:
         steps = mix.frames(layers, count)
         if mix.moves(layers):
             whole = len(layers) == 1 and len(layers[0]["bulbs"]) == count
-            name = mix.KEYS[layers[0]["look"]["effect"]] if whole else "mix"
-            await self.async_start_effect(name, steps, effects.DEFAULT_INTERVAL)
+            label = layers[0]["look"]["effect"] if whole else "mix"
+            await self.async_start_effect(mix.KEYS.get(label, label), steps, mix.interval(layers))
         elif segments := mix.as_segments(next(steps), self.segment_count):
             await self.async_set_segments(segments, wait=True)
         else:
@@ -248,7 +273,7 @@ class GoveeEavesDevice:
             for bulb, color in enumerate(self.bulb_colors(), start=1):
                 under.setdefault(color or self.rgb, []).append(bulb)
             layers = [mix.layer(b, {"type": "color", "rgb": c}) for c, b in under.items()]
-        await self.async_show_layers([*layers, mix.layer(bulbs, look)])
+        await self.async_show_layers([*layers, mix.layer(bulbs, look, self.own)])
 
     async def async_stop_showing(self) -> None:
         """Stop streaming, and go back to the mix that was showing before it, if any."""

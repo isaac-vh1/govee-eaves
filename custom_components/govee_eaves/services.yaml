@@ -219,6 +219,7 @@ set_lights:
     effect:
       selector:
         select:
+          custom_value: true
           translation_key: effect
           options:
             - chase
