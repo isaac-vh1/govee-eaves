@@ -30,6 +30,21 @@ def network(monkeypatch):
     return found
 
 
+@pytest.fixture(autouse=True)
+def library(aioclient_mock):
+    """Govee's scene list, as the public address returns it."""
+    def scene(name, code, param=b""):
+        effect = {"sceneCode": code, "scenceParam": base64.b64encode(param).decode()}
+        return {"sceneName": name, "lightEffects": [{**effect, "scenceName": ""}]}
+
+    natural = [scene("Sunrise", 11219, bytes(range(40))), scene("Milky\xa0Way", 300, b"abc")]
+    other = [scene("Rainbow", 22), scene("Sunrise", 5), scene("Chase", 6), {"sceneName": "Bad"},
+             scene("Zero", 0), {"sceneName": "Broken", "lightEffects": [{"sceneCode": "x"}]}]
+    payload = {"data": {"categories": [{"scenes": natural}, {"scenes": other}]}}
+    aioclient_mock.get("https://app2.govee.com/appsku/v1/light-effect-libraries", json=payload)
+    return aioclient_mock
+
+
 class FakeController(asyncio.DatagramProtocol):
     """Collects every packet sent to it, decoded."""
 

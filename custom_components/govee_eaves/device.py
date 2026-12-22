@@ -17,6 +17,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from . import protocol
 from .const import COALESCE_DELAY, FOLLOW_SETTLE, SEND_GAP, STREAM_KEEPALIVE
+from .scenes import Scene
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +52,8 @@ class GoveeEavesDevice:
         self.power = False
         self.brightness = 255
         self.rgb: protocol.RGB = (255, 255, 255)
+        self.scenes: dict[str, Scene] = {}
+        self.scene: str | None = None  # name of the Govee scene showing, if any
         self._before_off: dict[int, protocol.RGB | None] | None = None
         self._last_command = float("-inf")
         self.follow_settle = FOLLOW_SETTLE
@@ -141,6 +144,25 @@ class GoveeEavesDevice:
         self.rgb = protocol.clamp_rgb(rgb)
         await self.async_set_segments(dict.fromkeys(self.segment_colors, self.rgb), wait=True)
 
+    @callback
+    def set_scenes(self, scenes: dict[str, Scene]) -> None:
+        self.scenes = scenes
+        self._notify()
+
+    async def async_play_scene(self, name: str) -> None:
+        """The controller plays these by itself, so there is nothing to keep sending."""
+        if (scene := self.scenes.get(name)) is None:
+            raise HomeAssistantError(f"These lights have no effect called {name!r}")
+        self._drop_pending()
+        if self.streaming:
+            await self.async_stream_stop()
+        self._mark_power(True)
+        self.scene = name
+        self.segment_colors = dict.fromkeys(self.segment_colors)  # no longer known
+        self._notify()
+        frames = protocol.scene_frames(scene.code, scene.param)
+        await self._send([protocol.turn_message(True), protocol.pt_real_message(frames)])
+
     def _mark_power(self, on: bool) -> None:
         """Off shows every segment off; back on, the controller resumes its last look."""
         if on and not self.power and self._before_off is not None:
@@ -175,6 +197,7 @@ class GoveeEavesDevice:
         # Black is what "no single color" looks like. While streaming, the report can't
         # describe what's showing.
         if on and rgb and any(rgb) and settled and not self.streaming:
+            self.scene = None
             self.rgb = protocol.clamp_rgb(rgb)
             self.segment_colors = dict.fromkeys(self.segment_colors, self.rgb)
         self._notify()
@@ -202,6 +225,7 @@ class GoveeEavesDevice:
         self.check_segments(list(colors))
         if self.streaming:
             await self.async_stream_stop()
+        self.scene = None
         if turn_on:
             self._mark_power(True)
         for seg, rgb in colors.items():
@@ -267,6 +291,7 @@ class GoveeEavesDevice:
             await self._send([protocol.razer_message(protocol.RAZER_ON)], repeat=3)
             self.streaming = True
         self._mark_power(True)
+        self.scene = None
         self._last_frame = frame
         await self._send([protocol.razer_message(frame)])
         for seg in self.segment_colors:

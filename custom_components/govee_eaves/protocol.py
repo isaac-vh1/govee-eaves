@@ -71,6 +71,26 @@ def segment_color_frame(segments: Iterable[int], rgb: Sequence[int]) -> bytes:
     return ble_frame(body)
 
 
+def scene_frames(code: int, param: bytes = b"") -> list[bytes]:
+    """Frames that play a scene from Govee's scene list.
+
+    A scene's parameters go first, as ``a3`` frames: ``01 <frame count> 02`` and the
+    parameters, cut into 17-byte pieces. Pieces are numbered from 0, except that the last
+    is always ``ff``. ``33 05 04 <code, little-endian>`` then starts the scene. The layout
+    follows govee2mqtt and govee-local-api.
+    """
+    frames = []
+    if param:
+        size = FRAME_BODY_SIZE - 2
+        count = (len(param) + 3 + size - 1) // size
+        data = bytes([0x01, count, 0x02]) + param
+        for i in range(count):
+            index = 0xFF if i == count - 1 else i
+            frames.append(ble_frame(bytes([0xA3, index]) + data[i * size : (i + 1) * size]))
+    frames.append(ble_frame(bytes([0x33, 0x05, 0x04]) + code.to_bytes(2, "little")))
+    return frames
+
+
 def group_by_color(colors: Mapping[int, Sequence[int]]) -> dict[RGB, list[int]]:
     """{segment: color} -> {color: [segments]}, so each distinct color is a single frame."""
     groups: dict[RGB, list[int]] = {}

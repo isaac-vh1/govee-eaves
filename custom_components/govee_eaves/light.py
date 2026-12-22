@@ -15,6 +15,7 @@ from homeassistant.components.light import (
 )
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -51,7 +52,7 @@ def split_color(rgb: RGB) -> tuple[RGB, int]:
 
 
 class EavesLight(LightEntity, RestoreEntity):
-    """The whole run as one light, with the animations as effects."""
+    """The whole run as one light, with the animations and Govee's scenes as effects."""
 
     _attr_has_entity_name = True
     _attr_name = None  # named after the device
@@ -65,9 +66,6 @@ class EavesLight(LightEntity, RestoreEntity):
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)})
         self._followed = bool(entry_option(entry, CONF_FOLLOW))
         self._attr_assumed_state = not self._followed
-        if device.light_count:
-            self._attr_supported_features = LightEntityFeature.EFFECT
-            self._attr_effect_list = [EFFECT_OFF, *effects.LABELS.values()]
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -92,10 +90,21 @@ class EavesLight(LightEntity, RestoreEntity):
         return self._device.brightness
 
     @property
+    def effect_list(self) -> list[str] | None:
+        """Animations need a bulb count. Scenes appear once their list is downloaded."""
+        animations = effects.LABELS.values() if self._device.light_count else ()
+        names = [*animations, *self._device.scenes]
+        return [EFFECT_OFF, *names] if names else None
+
+    @property
+    def supported_features(self) -> LightEntityFeature:
+        return LightEntityFeature.EFFECT if self.effect_list else LightEntityFeature(0)
+
+    @property
     def effect(self) -> str | None:
-        if not self._device.light_count:
+        if not self.effect_list:
             return None
-        return effects.LABELS.get(self._device.effect or "", EFFECT_OFF)
+        return self._device.scene or effects.LABELS.get(self._device.effect or "", EFFECT_OFF)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         name = kwargs.get(ATTR_EFFECT)
@@ -103,8 +112,12 @@ class EavesLight(LightEntity, RestoreEntity):
             await self._device.async_set_solid(kwargs[ATTR_RGB_COLOR])
         elif name == EFFECT_OFF:
             await self._device.async_set_solid(self._device.rgb)
+        elif name in self._device.scenes:
+            await self._device.async_play_scene(name)
         elif name is not None:
-            key = next(k for k, label in effects.LABELS.items() if label == name)
+            key = next((k for k, label in effects.LABELS.items() if label == name), None)
+            if key is None:
+                raise ServiceValidationError(f"These lights have no effect called {name!r}")
             frames = effects.make_effect(key, self._device.check_stream())
             await self._device.async_start_effect(key, frames, ANIMATION_INTERVAL)
         elif not self.is_on or not kwargs:

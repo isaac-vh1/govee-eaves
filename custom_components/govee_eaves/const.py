@@ -23,7 +23,7 @@ COALESCE_DELAY = 0.08  # seconds to gather segment changes (e.g. a light group) 
 # The built-in integration polls every 30 s. For this long after a command, a color it reports
 # is taken as the result of that command, not as a change made somewhere else.
 FOLLOW_SETTLE = 45.0
-ADDRESS_CHECK = 600  # seconds between checks for a changed IP address
+ADDRESS_CHECK = 600  # seconds between checks for a changed IP address or a missing scene list
 FOLLOW_SETTLE_MATTER = 5.0  # Matter lights report changes right away
 STREAM_KEEPALIVE = 2.0  # seconds between resends of a held stream frame
 

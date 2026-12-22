@@ -9,7 +9,7 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.light import ATTR_BRIGHTNESS as LIGHT_BRIGHTNESS
-from homeassistant.components.light import ATTR_RGB_COLOR
+from homeassistant.components.light import ATTR_RGB_COLOR, EFFECT_OFF
 from homeassistant.const import CONF_HOST, STATE_OFF, STATE_ON, Platform
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, ServiceCall, State
 from homeassistant.exceptions import ServiceValidationError
@@ -20,7 +20,7 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import color as color_util
 
-from . import discovery, effects, protocol
+from . import discovery, effects, protocol, scenes
 from .const import (
     ADDRESS_CHECK,
     ATTR_BLOCK,
@@ -97,6 +97,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
     )
     _remove_stale_segments(hass, entry, device.segment_count)
     await _follow_light(hass, entry, device)
+    # The list belongs to one model, so there is none for "other" lights.
+    sku = model if model in MODELS and model != "OTHER" else None
+    scenes_outdated = False
+    if sku:
+        saved, scenes_outdated = await scenes.async_saved_scenes(hass, sku)
+        device.set_scenes(saved)
     settings = _settings(entry)
 
     async def reload_if_changed(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -107,13 +113,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
     entry.async_on_unload(entry.add_update_listener(reload_if_changed))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    async def check_address(_now: datetime | None = None) -> None:
+    async def check(_now: datetime | None = None) -> None:
+        nonlocal scenes_outdated
         await async_update_address(hass, entry, device)
+        if sku and scenes_outdated:  # tried again next time if it fails
+            reserved = {EFFECT_OFF, *effects.LABELS.values()}
+            if new := await scenes.async_download_scenes(hass, sku, reserved):
+                scenes_outdated = False
+                device.set_scenes(new)
 
-    entry.async_create_background_task(hass, check_address(), "govee_eaves address check")
+    entry.async_create_background_task(hass, check(), "govee_eaves address and scene check")
     entry.async_on_unload(
         async_track_time_interval(
-            hass, check_address, timedelta(seconds=ADDRESS_CHECK), cancel_on_shutdown=True
+            hass, check, timedelta(seconds=ADDRESS_CHECK), cancel_on_shutdown=True
         )
     )
     return True

@@ -1,13 +1,14 @@
 # Govee Eave Lights
 
-Per-segment and per-bulb control of **Govee Permanent Outdoor Lights 2** in Home Assistant, fully local over your network. No cloud, no API key.
+Per-segment and per-bulb control of **Govee Permanent Outdoor Lights 2** in Home Assistant, controlled locally over your network. No account or API key.
 
 Built for the **H705F** (150 ft, sold at Costco as the "Elite"), and it also covers the H705D (50 ft) and H705E (100 ft).
 
 | What | Status |
 |---|---|
 | Color any segment or group of segments | Packet format matches Govee app captures on the H705E, byte for byte |
-| One light for the whole run, with the animations as effects | New |
+| One light for the whole run, with animations and scenes as effects | New |
+| Govee app scenes, such as Christmas and Sunrise | New, not yet confirmed on real lights |
 | Optional light per segment (dashboards, groups, scenes, voice) | Works |
 | Patterns: red/green alternating, blocks of color | Works |
 | One color per **bulb** (streaming mode) | Confirmed on a real H705E, all 72 bulbs |
@@ -32,7 +33,7 @@ It runs **alongside** Home Assistant's built-in *Govee lights local* integration
 
 If your lights aren't found, you can enter their IP address instead. When the address changes later, the integration finds the lights again by their Govee ID, usually within 10 minutes.
 
-> **Separate IoT network?** Lights there usually can't be found automatically, so enter the IP address and give the controller a fixed one in your router. Home Assistant has to reach the lights on **UDP port 4003**. Allow that from Home Assistant to the lights. The lights don't need internet for this integration.
+> **Separate IoT network?** Lights there usually can't be found automatically, so enter the IP address and give the controller a fixed one in your router. Home Assistant has to reach the lights on **UDP port 4003**. Allow that from Home Assistant to the lights. The lights don't need internet for this integration. Home Assistant needs it only to download the scene list.
 
 ## Check the counts
 
@@ -50,7 +51,9 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 
 ## Use it
 
-You get one light, `light.<name>`: on/off, brightness, color, and the animations in its effect list.
+You get one light, `light.<name>`: on/off, brightness, color, and an effect list with the animations and Govee's own app scenes.
+
+**Scenes** play on the lights themselves, so they keep running without Home Assistant. The list for your model is downloaded from Govee once (only the model number is sent), saved, and checked for new scenes about once a month. Your own DIY scenes from the app aren't included.
 
 **Keeping its status right:** in the integration's *Configure*, set *Light to follow* to the same lights added through another integration. On/off, brightness and whole-run color then update when something else changes the lights: right away through **Matter**, or within about 30 seconds through *Govee lights local*. The followed light can be hidden so only one shows.
 
@@ -116,7 +119,7 @@ Colors can be `[r, g, b]`, `#rrggbb`, or a name. `green`, `warm white`, `cool wh
 
 ## Credits
 
-Protocol details come from public community research: the segment frame format and H705E captures from [govee-local-api](https://github.com/Galorhallen/govee-local-api), and the streaming format from community reverse-engineering of Govee's DreamView mode. This code is an independent implementation.
+Protocol details come from public community research: the segment frame format and H705E captures from [govee-local-api](https://github.com/Galorhallen/govee-local-api), the scene format from [govee2mqtt](https://github.com/wez/govee2mqtt) and govee-local-api, and the streaming format from community reverse-engineering of Govee's DreamView mode. This code is an independent implementation.
 
 ## License
 

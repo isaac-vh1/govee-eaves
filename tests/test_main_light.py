@@ -9,7 +9,7 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.govee_eaves import device as device_mod
-from custom_components.govee_eaves import protocol
+from custom_components.govee_eaves import protocol, scenes
 from custom_components.govee_eaves.const import DOMAIN
 
 from .test_integration import mask
@@ -26,7 +26,7 @@ async def setup(hass: HomeAssistant, lights=6, **options) -> MockConfigEntry:
     )
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     return entry
 
 
@@ -72,7 +72,7 @@ async def test_color_brightness_and_off(hass: HomeAssistant, controller) -> None
 async def test_animations_in_effect_list(hass: HomeAssistant, controller) -> None:
     entry = await setup(hass)
     names = hass.states.get(MAIN).attributes["effect_list"]
-    assert names == ["off", "Candy cane scroll", "Chase", "Color wipe", "Twinkle"]
+    assert names[:5] == ["off", "Candy cane scroll", "Chase", "Color wipe", "Twinkle"]
     await turn(hass, "turn_on", effect="Twinkle")
     assert hass.states.get(MAIN).attributes["effect"] == "Twinkle"
     await turn(hass, "turn_on", brightness=100)
@@ -84,7 +84,11 @@ async def test_animations_in_effect_list(hass: HomeAssistant, controller) -> Non
     assert hass.states.get(MAIN).state == "off"
 
 
-async def test_no_effects_without_bulb_count(hass: HomeAssistant, controller) -> None:
+async def test_no_effects_without_bulb_count_or_scenes(
+    hass: HomeAssistant, controller, library
+) -> None:
+    library.clear_requests()
+    library.get(scenes.LIBRARY_URL, status=500)
     await setup(hass, lights=0)
     assert "effect_list" not in hass.states.get(MAIN).attributes
 
