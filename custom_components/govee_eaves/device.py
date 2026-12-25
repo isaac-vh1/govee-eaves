@@ -43,7 +43,10 @@ class GoveeEavesDevice:
         self.entry_id = ""
         self.host = host
         self.segment_count = segments
-        self.light_count = lights
+        self.lights = lights  # on this controller
+        # Strings with their own controller that belong to the same house: how many bulbs
+        # each has, and its device while that is running. Their bulbs count on from ours.
+        self.joined: Callable[[], list[tuple[int, GoveeEavesDevice | None]]] = list
         self.repeat = max(1, repeat)
         # What each segment was last set to (None = never set since start-up, or unknown).
         self.segment_colors: dict[int, protocol.RGB | None] = {
@@ -87,6 +90,43 @@ class GoveeEavesDevice:
         self._layers_before_off: list[mix.Layer] = []
         self._layers_before_stream: list[mix.Layer] = []
 
+    # --- joined strings ------------------------------------------------------------------
+
+    @property
+    def light_count(self) -> int:
+        """All bulbs, those of joined strings included."""
+        return self.lights + sum(count for count, _ in self.joined())
+
+    @property
+    def _members(self) -> list[GoveeEavesDevice]:
+        return [device for _, device in self.joined() if device]
+
+    def _split[T](self, colors: Sequence[T]) -> tuple[Sequence[T], list[tuple[GoveeEavesDevice, Sequence[T]]]]:
+        """Our share of the colors, and that of every running joined string."""
+        joined = self.joined()
+        if not joined:
+            return colors, []
+        shares, start = [], self.lights
+        for count, device in joined:
+            if device and (share := colors[start : start + count]):
+                shares.append((device, share))
+            start += count
+        return colors[: self.lights], shares
+
+    async def async_member_ready(self) -> None:
+        """A joined string has started: let it take part in what is showing."""
+        if self.power and self.layers:
+            try:
+                await self.async_show_layers(self.layers)
+            except HomeAssistantError as err:
+                _LOGGER.debug("The joined string could not join in: %s", err)
+
+    @callback
+    def _let_go(self) -> None:
+        """Nobody sends frames any more, so the lights will leave streaming mode."""
+        if self.streaming and not self._keepalive and not self._effect_task and not self._expiry:
+            self._expiry = self.hass.loop.call_later(STREAM_EXPIRES, self._stream_expired)
+
     # --- lifecycle ---------------------------------------------------------------------
 
     async def async_start(self) -> None:
@@ -101,6 +141,8 @@ class GoveeEavesDevice:
             self._flush_handle = None
         self._cancel_keepalive()
         await self._async_cancel_effect()
+        for member in self._members:
+            member._let_go()
         if self._transport:
             self._transport.close()
             self._transport = None
@@ -129,7 +171,13 @@ class GoveeEavesDevice:
 
     def bulb_colors(self) -> list[protocol.RGB | None]:
         """What each bulb shows, as far as it's known. None where it isn't."""
-        count = self.light_count
+        colors = self._own_colors()
+        for count, device in self.joined():
+            colors += device.bulb_colors() if device else [None] * count
+        return colors
+
+    def _own_colors(self) -> list[protocol.RGB | None]:
+        count = self.lights
         if not self.power:
             return [(0, 0, 0)] * count
         if self.streaming and self.frame:
@@ -148,6 +196,8 @@ class GoveeEavesDevice:
         async with self._send_lock:
             for _ in range(repeat or self.repeat):
                 for message in messages:
+                    if self._transport is None:  # stopped meanwhile
+                        raise HomeAssistantError("Govee Eave Lights is not started")
                     try:
                         self._transport.sendto(message, (self.host, protocol.COMMAND_PORT))
                     except OSError as err:
@@ -165,6 +215,8 @@ class GoveeEavesDevice:
         self._mark_power(True)
         self._notify()
         await self._send([protocol.turn_message(True)])
+        for member in self._members:
+            await member.async_turn_on()
 
     async def async_turn_off(self) -> None:
         self._drop_pending()
@@ -176,16 +228,22 @@ class GoveeEavesDevice:
         self._mark_power(False)
         self._notify()
         await self._send([protocol.turn_message(False)])
+        for member in self._members:
+            await member.async_turn_off()
 
     async def async_set_brightness(self, brightness: int) -> None:
         """0-255, on top of whatever is showing."""
         self.brightness = brightness
         self._notify()
         await self._send([protocol.brightness_message(round(brightness / 255 * 100))])
+        for member in self._members:
+            await member.async_set_brightness(brightness)
 
     async def async_set_solid(self, rgb: Sequence[int]) -> None:
         self.rgb = protocol.clamp_rgb(rgb)
         await self.async_set_segments(dict.fromkeys(self.segment_colors, self.rgb), wait=True)
+        for member in self._members:
+            await member.async_set_solid(rgb)
 
     @callback
     def set_scenes(self, scenes: dict[str, Scene]) -> None:
@@ -257,12 +315,20 @@ class GoveeEavesDevice:
             whole = len(layers) == 1 and len(layers[0]["bulbs"]) == count
             label = layers[0]["look"]["effect"] if whole else "mix"
             await self.async_start_effect(mix.KEYS.get(label, label), steps, mix.interval(layers))
-        elif segments := mix.as_segments(next(steps), self.segment_count):
-            await self.async_set_segments(segments, wait=True)
         else:
-            await self.async_stream(next(steps), hold=True)
+            mine, shares = self._split(next(steps))
+            await self._show_still(mine)
+            for member, share in shares:
+                await member._show_still(share)
         self._set_layers(layers)
         self._notify()
+
+    async def _show_still(self, colors: Sequence[protocol.RGB]) -> None:
+        """Colors on this controller only, in the way that lasts longest."""
+        if segments := mix.as_segments(colors, self.segment_count):
+            await self.async_set_segments(segments, wait=True)
+        else:
+            await self.async_stream(colors, hold=True)
 
     async def async_paint(self, bulbs: Sequence[int], look: dict) -> None:
         """Change only these bulbs. The rest keeps what it shows, animations included. A Govee
@@ -274,6 +340,13 @@ class GoveeEavesDevice:
                 under.setdefault(color or self.rgb, []).append(bulb)
             layers = [mix.layer(b, {"type": "color", "rgb": c}) for c, b in under.items()]
         await self.async_show_layers([*layers, mix.layer(bulbs, look, self.own)])
+
+    async def async_stop_all(self) -> None:
+        """End what is sent from here, for when the bulbs are about to get other numbers."""
+        if self.streaming or self.layers:
+            await self.async_stream_stop()
+        self._layers_before_off = []
+        self.layers_to_restore = []
 
     async def async_stop_showing(self) -> None:
         """Stop streaming, and go back to the mix that was showing before it, if any."""
@@ -296,6 +369,9 @@ class GoveeEavesDevice:
         self._notify()
         frames = protocol.scene_frames(scene.code, scene.param)
         await self._send([protocol.turn_message(True), protocol.pt_real_message(frames)])
+        for member in self._members:
+            if name in member.scenes:
+                await member.async_play_scene(name)
 
     def _mark_power(self, on: bool) -> None:
         """Off shows every segment off; back on, the controller resumes its last look."""
@@ -420,7 +496,8 @@ class GoveeEavesDevice:
             raise HomeAssistantError(
                 "Set the number of lights in the integration's options before streaming"
             )
-        if lights > protocol.MAX_STREAM_LIGHTS:
+        most = max(self.lights, *(n for n, _ in joined)) if (joined := self.joined()) else lights
+        if most > protocol.MAX_STREAM_LIGHTS:
             raise HomeAssistantError(
                 f"Streaming handles at most {protocol.MAX_STREAM_LIGHTS} lights per controller"
             )
@@ -429,6 +506,7 @@ class GoveeEavesDevice:
     async def async_stream(self, colors: Sequence[Sequence[int]], *, hold: bool) -> None:
         """Show one color per light. ``hold`` resends the frame every few seconds, since the
         controller may drop back to its normal mode when frames stop coming."""
+        colors, shares = self._split(colors)
         frame = protocol.razer_frame(colors)
         self._cancel_keepalive()
         await self._async_cancel_effect()
@@ -448,6 +526,8 @@ class GoveeEavesDevice:
         self._last_frame = frame
         self._show_frame(colors)
         await self._send([protocol.razer_message(frame)])
+        if self._transport is None:  # stopped meanwhile: leave no timers behind
+            raise HomeAssistantError("Govee Eave Lights is not started")
         for seg in self.segment_colors:
             self.segment_colors[seg] = None  # segments no longer describe what's showing
         self._notify()
@@ -457,6 +537,8 @@ class GoveeEavesDevice:
             )
         else:
             self._expiry = self.hass.loop.call_later(STREAM_EXPIRES, self._stream_expired)
+        for member, share in shares:
+            await member.async_stream(share, hold=hold)
 
     @callback
     def _stream_expired(self) -> None:
@@ -497,9 +579,10 @@ class GoveeEavesDevice:
         """Show the first frame now, then keep sending one frame per ``interval`` seconds in
         the background until streaming stops, a segment is set or something else streams."""
         first = [protocol.clamp_rgb(c) for c in next(frames)]
-        protocol.razer_frame(first)  # raise bad input here, not in the background
+        protocol.razer_frame(self._split(first)[0])  # raise bad input here, not later
         await self.async_stream(first, hold=False)
-        self._cancel_keepalive()  # the next steps keep it going
+        for device in (self, *self._members):
+            device._cancel_keepalive()  # the next steps keep it going
         self.effect = name
         self._effect_task = self.hass.async_create_background_task(
             self._run_effect(frames, interval), f"govee_eaves effect {name} {self.host}"
@@ -518,12 +601,13 @@ class GoveeEavesDevice:
                 await asyncio.sleep(max(0.0, due - loop.time()))
                 if loop.time() - due > interval:
                     due = loop.time()  # fell behind (slow sends): don't try to catch up
-                colors = next(frames)
-                message = protocol.razer_message(protocol.razer_frame(colors))
+                colors, shares = self._split(next(frames))
                 try:
-                    # Once: the next frame follows soon anyway, and repeats would slow it.
-                    await self._send([message], repeat=1)
-                    self._show_frame(colors)
+                    # All controllers at once, so the strings stay in step.
+                    await asyncio.gather(
+                        *(m._send_step(share) for m, share in shares if m.streaming),
+                        self._send_step(colors),
+                    )
                     failures = 0
                 except HomeAssistantError as err:
                     failures += 1
@@ -531,6 +615,12 @@ class GoveeEavesDevice:
                         _LOGGER.warning("Effect frames are not getting through: %s", err)
         finally:
             self.effect = None
+
+    async def _send_step(self, colors: Sequence[Sequence[int]]) -> None:
+        # Once: the next frame follows soon anyway, and repeats would slow it.
+        message = protocol.razer_message(protocol.razer_frame(colors))
+        await self._send([message], repeat=1)
+        self._show_frame(colors)
 
     async def _async_cancel_effect(self) -> None:
         task, self._effect_task = self._effect_task, None
@@ -553,3 +643,6 @@ class GoveeEavesDevice:
         if was_streaming:
             self._restore_look()
             self._notify()
+            for member in self._members:
+                if member.streaming:
+                    await member.async_stream_stop()

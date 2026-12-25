@@ -61,9 +61,13 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 
 In Settings, set *Drawing* to **3D** if your lights go around corners. A *House corner* then turns the run to the next side of the house, as an outside or inside corner. Drag the picture sideways, or use its arrows, to walk around the house. The picture on the dashboard card turns too.
 
-If there is more than one string, or a roof in front of or above another, add **New string** where the next one starts. Set where that is, counted in bulb spacings from the start of the first string, and which way it goes. This works in the flat drawing too. Its bulbs count on from the string before it. Each string can be controlled as a part, by its name.
+**Drag pieces in the picture to build your house.** Under *Add a piece*, drag one onto a straight run and it becomes part of that run, using some of its bulbs. Drop it anywhere else and it stands on its own, for example a second peak above another. A piece on a straight run slides along it; pull it away to put it somewhere else. Pieces snap together when their ends nearly touch. In 3D, turn the house to its side to move a piece forward or back.
 
-This is about strings on one controller. Lights with their own controller are added as separate lights, with their own picture.
+Tap a piece to change its bulbs and slope, or to untick *Lights* for a part of the house that has none. *All pieces* lists exact numbers and the order the string runs in. Add **New string** where another string on the same controller starts.
+
+#### Several controllers on one house
+
+Each controller is added as its own set of lights first. Then open Settings in the page of the one that should come first, and under *Lights on this house* choose **Join** next to the other. Their lengths can differ: bulbs count on from one string to the next. The picture, colors, animations, groups and calendar then cover both, and so does the first one's light entity. Use that entity in automations. *Take out* separates them again.
 
 ### Parts, groups and single bulbs
 
@@ -79,6 +83,10 @@ Next to *Animations*, press *Make your own*. Start from an example or from scrat
 
 After saving, the effect works like any other animation: on the whole house or a part, in the calendar, in the light's effect list, and by name in `govee_eaves.set_lights`. The pencil next to it changes or deletes it. These effects are sent by Home Assistant, so moving ones stop when it does.
 
+### Effect groups
+
+Effects are in tabs: favorites, your own, animations, and each scene category. **+ Group** makes a tab of your own, such as *Game day*, with any mix of your effects, animations and Govee scenes. Groups also show on the dashboard card, unless you turn that off for a group.
+
 ### The calendar
 
 Add **rules**, such as *every day from sunset to 11 PM, warm white*. A rule has:
@@ -90,7 +98,7 @@ Where rules overlap, the higher one in the list wins. Drag a rule by its dots to
 
 The lights change only when the calendar does. A color or scene picked by hand, or set by an automation, stays until the calendar's next change. At the end of a rule's hours the lights go off. Administrators can change the calendar; everyone can see it.
 
-**Dashboard card:** edit a dashboard, choose *Add card* and pick *Eave lights*. It shows your house, on/off, brightness and your favorites. With more than one set of lights, choose one with `entity`:
+**Dashboard card:** edit a dashboard, choose *Add card* and pick *Eave lights*. It shows your house, on/off, brightness and your favorites and effect groups as quick actions. With more than one set of lights, choose one with `entity`:
 ```yaml
 type: custom:govee-eaves-card
 entity: light.eave_lights

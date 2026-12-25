@@ -357,6 +357,8 @@ class Calendar:
         if self._stopped:
             return
         self._cancel_timer()
+        if self._houses.joined_to(self._entry_id):
+            return  # the calendar of the whole house decides
         current, following = self.now_and_next()
         # Look again at least once a day.
         wake = min(

@@ -147,29 +147,40 @@ class ColorWheel {
   }
 }
 
-/** Walk along the pieces and place every bulb. One unit is the gap between two bulbs. */
+/** Walk along the pieces and place every bulb. One unit is the gap between two bulbs.
+ *  `runs` are the lines per piece; `starts` and `ends` say where each begins and ends, before
+ *  mirroring for from_right, as a piece's `at` does. */
 function layout(house) {
   let x = 0;
   let y = 0;
   let dir = 1;
   const start = (back = 0) => Object.assign([[x, y]], { back });
-  let parts = [start()]; // roof lines; a gap or another string starts a new one
-  const corners = [];
-  const bulbs = [];
-  const owner = [];
+  let parts = [start()]; // roof lines; a gap or a piece somewhere else starts a new one
+  const [corners, bulbs, owner, runs, starts, ends] = [[], [], [], [], [], []];
+  const spot = (back) => ({ right: x, up: -y, back, heading: dir < 0 ? 180 : 0, to_left: dir < 0 });
   house.pieces.forEach((piece, index) => {
     const line = () => parts[parts.length - 1];
+    if (piece.at) {
+      [x, y, dir] = [piece.at.right, -piece.at.up, piece.at.to_left ? -1 : 1];
+      parts.push(start(piece.at.back));
+    }
+    starts.push(spot(line().back));
+    const run = [[x, y]];
+    runs.push(run);
+    const lineTo = () => { line().push([x, y]); run.push([x, y]); };
+    const bulb = (at) => {
+      if (piece.dark) return;
+      bulbs.push(at);
+      owner.push(index);
+    };
     const walk = (count, dx, dy) => {
-      for (let i = 0; i < count; i++) {
-        bulbs.push([x + dir * dx * (i + 0.5), y + dy * (i + 0.5)]);
-        owner.push(index);
-      }
+      for (let i = 0; i < count; i++) bulb([x + dir * dx * (i + 0.5), y + dy * (i + 0.5)]);
       x += dir * dx * count;
       y += dy * count;
-      line().push([x, y]);
+      lineTo();
     };
     const a = ((piece.angle ?? 35) * Math.PI) / 180;
-    const n = piece.bulbs || 0;
+    const n = (piece.dark ? piece.length : piece.bulbs) || 0;
     if (piece.type === "straight") walk(n, 1, 0);
     else if (piece.type === "slope_up") walk(n, Math.cos(a), -Math.sin(a));
     else if (piece.type === "slope_down") walk(n, Math.cos(a), Math.sin(a));
@@ -177,33 +188,37 @@ function layout(house) {
     else if (piece.type === "down") walk(n, 0, 1);
     else if (piece.type === "peak") {
       const [dx, dy, half] = [dir * Math.cos(a), Math.sin(a), n / 2];
+      const [left, low] = [x, y];
       for (let i = 0; i < n; i++) {
         const d = i + 0.5;
-        bulbs.push([x + dx * d, y - dy * (d <= half ? d : n - d)]);
-        owner.push(index);
+        bulb([left + dx * d, low - dy * (d <= half ? d : n - d)]);
       }
-      line().push([x + dx * half, y - dy * half]);
-      x += dx * n;
-      line().push([x, y]);
+      [x, y] = [left + dx * half, low - dy * half];
+      lineTo();
+      [x, y] = [left + dx * n, low];
+      lineTo();
     } else if (piece.type === "corner") {
       corners.push([x + dir * 0.5, y]);
       x += dir;
-      line().push([x, y]);
+      lineTo();
     } else if (piece.type === "gap") {
       x += dir * (piece.length || 4);
       parts.push(start(line().back));
-    } else if (piece.type === "string") {
+    } else if (piece.type === "string" && piece.right !== undefined) {
       [x, y, dir] = [piece.right ?? 0, -(piece.up ?? 0), piece.to_left ? -1 : 1];
       parts.push(start(piece.back ?? 0));
     }
+    ends.push(spot(line().back));
   });
   parts = parts.filter((part) => part.length > 1);
   if (!parts.length) parts = [start()];
-  parts.sort((one, other) => other.back - one.back); // what is in front is drawn last
+  // What is in front is drawn last, and of what is in one plane the lowest.
+  const height = (part) => Math.max(...part.map((p) => p[1]));
+  parts.sort((one, other) => other.back - one.back || height(one) - height(other));
   if (house.from_right) {
-    for (const p of [...parts.flat(), ...corners, ...bulbs]) p[0] = -p[0];
+    for (const p of new Set([...parts.flat(), ...corners, ...bulbs, ...runs.flat()])) p[0] = -p[0];
   }
-  return { parts, corners, bulbs, owner };
+  return { parts, corners, bulbs, owner, runs, starts, ends };
 }
 
 /** The same in space: x to the right, y up, z towards the street. A wall is what is below one
@@ -212,10 +227,18 @@ function layout3d(house) {
   let at = [0, 0, 0];
   let heading = 0; // 0 goes right along the front, 90 goes back along the right side
   let hand = 1; // -1 when the string goes the other way around the house
-  const walls = [];
-  const owner = [];
+  const [walls, owner, runs, starts, ends] = [[], [], [], [], []];
+  const spot = () => ({ right: at[0], up: at[1], back: -at[2], heading: ((heading % 360) + 360) % 360, to_left: hand < 0 });
   house.pieces.forEach((piece, index) => {
-    const n = piece.bulbs || 0;
+    if (piece.at) {
+      at = [piece.at.right, piece.at.up, -piece.at.back];
+      heading = piece.at.heading ?? 0;
+      hand = piece.at.to_left ? -1 : 1;
+    }
+    starts.push(spot());
+    const run = [at];
+    runs.push(run);
+    const n = (piece.dark ? piece.length : piece.bulbs) || 0;
     const a = ((piece.angle ?? 35) * Math.PI) / 180;
     const h = (heading * Math.PI) / 180;
     const walk = (count, flat, rise) => {
@@ -224,12 +247,13 @@ function layout3d(house) {
       const place = (d) => at.map((v, i) => v + step[i] * d);
       const bulbs = [];
       // With an odd number, a bulb is right at the top of a peak and counts as going up.
-      for (let d = walk.from ?? 0.5; d <= count; d++) {
+      for (let d = walk.from ?? 0.5; d <= count && !piece.dark; d++) {
         bulbs.push({ at: place(d), number: owner.length });
         owner.push(index);
       }
       walls.push({ from: at, to: place(count), out: [hand * Math.sin(h), hand * Math.cos(h)], bulbs });
       at = place(count);
+      run.push(at);
     };
     if (piece.type === "straight") walk(n, 1, 0);
     else if (piece.type === "slope_up") walk(n, Math.cos(a), Math.sin(a));
@@ -243,11 +267,12 @@ function layout3d(house) {
     } else if (piece.type === "corner") heading += hand * (piece.bend ?? 90);
     else if (piece.type === "gap") {
       at = [at[0] + Math.cos(h) * (piece.length || 4), at[1], at[2] - Math.sin(h) * (piece.length || 4)];
-    } else if (piece.type === "string") {
+    } else if (piece.type === "string" && piece.right !== undefined) {
       at = [piece.right ?? 0, piece.up ?? 0, -(piece.back ?? 0)];
       hand = piece.to_left ? -1 : 1;
       heading = Math.max(0, SIDES.findIndex(([id]) => id === piece.side)) * 90 + (piece.to_left ? 180 : 0);
     }
+    ends.push(spot());
   });
   if (house.from_right) {
     const flip = (p) => [-p[0], ...p.slice(1)];
@@ -255,8 +280,53 @@ function layout3d(house) {
       Object.assign(wall, { from: flip(wall.from), to: flip(wall.to), out: flip(wall.out) });
       for (const bulb of wall.bulbs) bulb.at = flip(bulb.at);
     }
+    runs.forEach((run, i) => { runs[i] = run.map(flip); });
   }
-  return { walls, owner };
+  return { walls, owner, runs, starts, ends };
+}
+
+/** Pieces from before 0.5.7, where a string's mark said where it starts. Now its first piece does. */
+function placed(pieces) {
+  const next = structuredClone(pieces);
+  next.forEach((piece, i) => {
+    if (piece.type !== "string" || piece.right === undefined) return;
+    const { right, up = 0, back = 0, side = "front", to_left = false } = piece;
+    const heading = (Math.max(0, SIDES.findIndex(([id]) => id === side)) * 90 + (to_left ? 180 : 0)) % 360;
+    for (const key of ["right", "up", "back", "side", "to_left"]) delete piece[key];
+    const first = next.slice(i + 1).find((other) => other.type !== "string");
+    if (first && !first.at) first.at = { right, up, back, heading, to_left };
+  });
+  return next;
+}
+
+/** Leave out places that say what follows from the piece before anyway. */
+function joinEnds(house) {
+  const flat = layout(house);
+  const space = layout3d(house);
+  const where = house.view === "3d" ? space : flat;
+  const zero = { right: 0, up: 0, back: 0, heading: 0, to_left: false };
+  house.pieces.forEach((piece, i) => {
+    if (!piece.at) return;
+    const [end, turn] = i ? [where.ends[i - 1], space.ends[i - 1]] : [zero, zero];
+    const same = ["right", "up", "back"].every((key) => Math.abs(piece.at[key] - end[key]) < 0.05);
+    if (same && (piece.at.heading ?? 0) === turn.heading && Boolean(piece.at.to_left) === turn.to_left) delete piece.at;
+  });
+  return house;
+}
+
+/** Put a new piece in a straight run, using some of its bulbs. */
+function splitRun(pieces, index, share, piece) {
+  const run = pieces[index];
+  const key = run.dark ? "length" : "bulbs";
+  const total = run[key];
+  const size = PIECES[piece.type].bulbs ? Math.max(1, Math.min(12, Math.floor(total / 3))) : 0;
+  const before = Math.max(0, Math.min(total - size, Math.round(share * total - size / 2)));
+  const after = total - size - before;
+  const middle = size ? { ...piece, bulbs: 0, [key]: size, ...(run.dark ? { dark: true } : {}) } : piece;
+  const rest = { ...run, id: before ? newId() : run.id, name: before ? "" : run.name, [key]: after };
+  delete rest.at;
+  if (!before && run.at) middle.at = run.at;
+  return [...pieces.slice(0, index), ...(before ? [{ ...run, [key]: before }] : []), middle, ...(after ? [rest] : []), ...pieces.slice(index + 1)];
 }
 
 /** A dark color still shows the bulb itself, as an unlit one does. */
@@ -283,13 +353,15 @@ function backToFront(walls, view) {
     return d !== null && test(d);
   });
   const isBehind = (a, b) => all(b, a, (d) => d < 0.01) || all(a, b, (d) => d > -0.01);
+  const height = (w) => (w.from[1] + w.to[1]) / 2;
   const sorted = [...walls].sort((a, b) => middle(a) - middle(b));
   const [done, order] = [new Set(), []];
   const add = (wall) => {
     if (done.has(wall)) return;
     done.add(wall);
     for (const other of sorted) {
-      if (!done.has(other) && isBehind(other, wall) && !isBehind(wall, other)) add(other);
+      if (done.has(other) || !isBehind(other, wall)) continue;
+      if (!isBehind(wall, other) || height(other) > height(wall) + 0.01) add(other);
     }
     order.push(wall);
   };
@@ -317,6 +389,7 @@ class HouseView {
     let from = null;
     this.root.addEventListener("pointerdown", (ev) => {
       this.dragged = false;
+      if (this.grab?.(ev)) return;
       if (this.shape && !ev.button && !this.root.classList.contains("picking")) from = [ev.clientX, turned];
     });
     this.root.addEventListener("pointermove", (ev) => {
@@ -361,7 +434,9 @@ class HouseView {
     const angle = (turned * Math.PI) / 180;
     const [sin, cos] = [Math.sin(angle), Math.cos(angle)];
     const [tiltSin, tiltCos] = [Math.sin(0.3), Math.cos(0.3)];
-    const ends = walls.length ? walls.flatMap((w) => [w.from, w.to]) : [[0, 0, 0]];
+    // While dragging a piece the picture keeps its size.
+    if (!this.hold || !this.ends) this.ends = walls.length ? walls.flatMap((w) => [w.from, w.to]) : [[0, 0, 0]];
+    const { ends } = this;
     const range = (i) => [Math.min(...ends.map((p) => p[i])), Math.max(...ends.map((p) => p[i]))];
     const [[x0, x1], [y0, y1], [z0, z1]] = [range(0), range(1), range(2)];
     const middle = [(x0 + x1) / 2, (z0 + z1) / 2];
@@ -374,7 +449,7 @@ class HouseView {
       return [dx * cos - dz * sin, -(y - ground) * tiltCos + away(dx, dz) * tiltSin];
     };
     const pad = Math.max(2, radius * 0.08);
-    const top = -(y1 - ground) * tiltCos - radius * tiltSin * 0.6 - pad;
+    const top = -(y1 - ground) * tiltCos - radius * tiltSin * 0.6 - pad - (this.grab ? 6 : 0);
     const bottom = radius * tiltSin + pad;
     this.root.setAttribute("viewBox", [-radius - pad, top, 2 * (radius + pad), bottom - top].map((v) => v.toFixed(2)).join(" "));
 
@@ -420,6 +495,9 @@ class HouseView {
       group.append(glow, core);
       this.root.append(group);
     }
+    this.project = project;
+    this.lines = this.shape.runs.map((run) => run.map(project));
+    this.setChosen(this.chosen);
     const step = Math.round(turned / 45) % 8;
     this.side.textContent = ["Front", "Front right", "Right side", "Back right", "Back", "Back left", "Left side", "Front left"][step];
     if (this.colors) this.setColors(...this.colors);
@@ -427,11 +505,11 @@ class HouseView {
   }
 
   drawFlat(house) {
-    const { parts, corners, bulbs, owner } = layout(house);
+    const { parts, corners, bulbs, owner, runs } = layout(house);
     this.owner = owner;
-    const all = [...parts.flat(), ...bulbs];
-    const xs = all.map((p) => p[0]);
-    const ys = all.map((p) => p[1]);
+    if (!this.hold || !this.ends) this.ends = [...parts.flat(), ...bulbs];
+    const xs = this.ends.map((p) => p[0]);
+    const ys = this.ends.map((p) => p[1]);
     const [minX, maxX] = [Math.min(...xs), Math.max(...xs)];
     const [minY, maxY] = [Math.min(...ys), Math.max(...ys)];
     const width = Math.max(12, maxX - minX);
@@ -439,7 +517,8 @@ class HouseView {
     const ground = maxY + wall;
     const pad = Math.max(2, width * 0.04);
     this.root.replaceChildren();
-    const box = [minX - pad, minY - pad * 1.5, width + pad * 2, ground - minY + pad * 1.5 + 0.8];
+    const above = pad * 1.5 + (this.grab ? 8 : 0); // room to put something on top
+    const box = [minX - pad, minY - above, width + pad * 2, ground - minY + above + 0.8];
     this.root.setAttribute("viewBox", box.map((v) => v.toFixed(2)).join(" "));
 
     for (const part of parts) {
@@ -472,6 +551,54 @@ class HouseView {
       return pair;
     });
     this.root.append(glow, core);
+    this.project = ([x, y]) => [x, y];
+    this.lines = runs;
+    this.setChosen(this.chosen);
+  }
+
+  /** Mark one piece, by its place in the list. */
+  setChosen(index) {
+    this.chosen = index;
+    this.root.querySelector(".chosen")?.remove();
+    const line = this.lines[index];
+    if (line?.length > 1) this.root.append(svg("polyline", { points: line.map((p) => p.join(",")).join(" "), class: "chosen" }));
+  }
+
+  /** Where the pointer is, in the units of the picture. */
+  pointer(ev) {
+    const { x, y } = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(this.root.getScreenCTM().inverse());
+    return [x, y];
+  }
+
+  /** The piece nearest to the pointer, and how far along it that is (0 to 1). */
+  pieceAt(ev, reach = 4) {
+    const [px, py] = this.pointer(ev);
+    let best = null;
+    this.lines.forEach((line, index) => {
+      const sizes = line.slice(1).map((to, i) => Math.hypot(to[0] - line[i][0], to[1] - line[i][1]));
+      const total = sizes.reduce((sum, size) => sum + size, 0);
+      let passed = 0;
+      sizes.forEach((size, i) => {
+        if (!size) return;
+        const [[ax, ay], [bx, by]] = [line[i], line[i + 1]];
+        const share = Math.max(0, Math.min(1, ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / size ** 2));
+        const away = Math.hypot(ax + (bx - ax) * share - px, ay + (by - ay) * share - py) - (index === this.chosen ? 1 : 0);
+        if (away < (best?.away ?? reach)) best = { index, away, share: (passed + share * size) / total };
+        passed += size;
+      });
+    });
+    return best;
+  }
+
+  /** What moving this far in the picture means on the house. In 3D that is along the front or,
+   *  seen more from a side, along that side. */
+  moveBy([dx, dy], fromRight) {
+    const side = fromRight ? -1 : 1;
+    if (!this.shape) return { right: side * dx, up: -dy, back: 0 };
+    const angle = (turned * Math.PI) / 180;
+    const [sin, cos] = [Math.sin(angle), Math.cos(angle)];
+    const [x, z] = Math.abs(cos) >= Math.abs(sin) - 1e-9 ? [dx / cos, 0] : [0, -dx / sin];
+    return { right: side * x, up: ((x * sin + z * cos) * Math.sin(0.3) - dy) / Math.cos(0.3), back: -z };
   }
 
   /** Put a ring around these bulbs (numbered from 1). */
@@ -795,6 +922,8 @@ const STYLES = `
   .face { fill: hsl(228 35% var(--light)); fill-opacity: .86; } .behind { fill-opacity: .7; }
   .turn { position: absolute; bottom: 4px; left: 0; right: 0; display: flex; justify-content: center; align-items: center; gap: 8px; color: #dfe4f7; font-size: 13px; pointer-events: none; }
   .turn button { pointer-events: auto; min-height: 32px; padding: 0 12px; font-size: 20px; line-height: 1; border-color: transparent; background: rgba(16,22,46,.6); } .turn span { min-width: 74px; text-align: center; }
+  .chosen { fill: none; stroke: #fff; stroke-opacity: .55; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+  .house.building { touch-action: none; cursor: grab; }
   .house.picking { touch-action: none; cursor: pointer; }
   button, input, select { font: inherit; color: inherit; }
   button { cursor: pointer; border: 1px solid var(--divider-color); background: transparent; border-radius: 18px; min-height: 36px; padding: 6px 14px; }
@@ -809,6 +938,9 @@ const STYLES = `
   .row > .grow { flex: 1; min-width: 120px; }
   .muted { color: var(--secondary-text-color); font-size: 14px; line-height: 1.4; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .choice button[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .strip { display: flex; gap: 8px; overflow-x: auto; padding: 3px 3px 8px; margin: 0 -3px; scrollbar-width: thin; } .strip > * { flex: none; }
+  .new { border-style: dashed; }
   .chip { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 18px; overflow: hidden; }
   .chip button { border: 0; border-radius: 0; }
   .chip .star { padding: 6px 12px 6px 4px; color: var(--secondary-text-color); }
@@ -866,10 +998,24 @@ class EavesBase extends HTMLElement {
     await this.subscribe();
   }
 
-  choose(lights) { return lights[0]; }
+  choose(lights) { return lights.find((l) => !l.joined_to) ?? lights[0]; }
 
   ask(type, data = {}) {
     return this._hass.connection.sendMessagePromise({ type: `govee_eaves/${type}`, ...data });
+  }
+
+  /** Effects by tab: [id, name, effects]. Scenes come last, by Govee's categories. */
+  effectTabs(scenes = true) {
+    const { light } = this;
+    const own = light.own.map((e) => e.name);
+    const all = new Set([...light.animations, ...(scenes ? light.scenes : [])]);
+    return [
+      ["favorites", "Favorites", light.favorites],
+      ...light.collections.map((c) => [`group:${c.id}`, c.name, c.effects, c]),
+      ["own", "My own", own],
+      ["animations", "Animations", light.animations.filter((n) => !own.includes(n))],
+      ...(scenes ? [...light.categories].map(([name, list]) => [`scenes:${name}`, name, list]) : []),
+    ].map(([id, name, list, group]) => ({ id, name, group, effects: list.filter((n) => all.has(n)) }));
   }
 
   /** The house picture, with a player for whatever moves on it. */
@@ -1011,7 +1157,7 @@ class EavesPanel extends EavesBase {
           this.build();
           this.subscribe();
         },
-      }, ...this.lights.map((l) => el("option", { selected: l === this.light }, l.name)))
+      }, ...this.lights.map((l) => el("option", { selected: l === this.light }, l.joined_to ? `${l.name} (joined)` : l.name)))
       : null;
     this.toast = el("div", { class: "toast", role: "status", hidden: true });
     this.main = el("main");
@@ -1065,35 +1211,33 @@ class EavesPanel extends EavesBase {
     this.cancel = el("button", { hidden: true, onclick: () => { this.endPreview(); this.update(); } }, "Back to live");
     this.wheel = new ColorWheel((color) => this.color(color));
     this.search = el("input", {
-      type: "search", placeholder: "Find a scene", "aria-label": "Find a scene",
+      type: "search", placeholder: "Find an effect", "aria-label": "Find an effect",
       oninput: () => this.listEffects(),
     });
-    this.favorites = el("div", { class: "chips" });
-    this.animations = el("div", { class: "chips" });
-    this.categories = el("div", { class: "chips categories", role: "group", "aria-label": "Scene categories" });
-    this.scenes = el("div");
-    this.favoriteBox = el("section", {}, el("h2", {}, "Favorites"), this.favorites);
+    this.tabs = el("div", { class: "strip choice", role: "group", "aria-label": "Effects by group" });
+    this.effects = el("div", { class: "chips" });
+    this.effectNote = el("p", { class: "muted under-chips" });
+    this.mode ??= "color";
+    const showMode = () => this.main.classList.toggle("effects-first", this.mode === "effects");
+    showMode();
+    const admin = this._hass.user?.is_admin;
     this.main.append(
       el("section", { class: "stage" },
         this.view.box,
         el("div", { class: "row bar", "aria-live": "polite" }, this.status, this.cancel, this.go)),
       this.scopeBox,
       el("section", {}, this.basics(),
+        el("div", { class: "mode" }, choice("What to pick", [["color", "Color"], ["effects", "Effects"]], this.mode, (id) => { this.mode = id; showMode(); })),
         el("div", { class: "colors" }, this.wheel.root,
           el("div", {}, this.colorHint = el("p", { class: "muted" }),
             el("div", { class: "row" }, ...SWATCHES.map(([name, hex]) => el("button", {
               class: "swatch", title: name, "aria-label": name, style: `background:#${hex}`,
               onclick: () => this.color(rgb(hex)),
             }))), this.darken = el("button", { class: "darken", onclick: () => this.paint({ type: "off" }) })))),
-      this.favoriteBox,
-      el("section", {}, el("div", { class: "row" }, el("h2", { class: "grow" }, "Animations"),
-        this._hass.user?.is_admin ? el("button", { onclick: () => this.editEffect() }, "Make your own") : null),
-        el("p", { class: "muted" }, "Pick an animation or scene to see it on your house first."), this.animations),
-      this.wholeOnly = el("section", {}, el("p", { class: "muted last" }, "Govee scenes always cover the whole house. Pick Whole house above to use them.")),
-      this.sceneBox = el("section", {}, el("div", { class: "row" }, el("h2", { class: "grow" }, "Govee scenes"), this.search),
-        this.light.scenes.length ? null
-          : el("p", { class: "muted" }, "The scene list hasn't been downloaded yet. Reload this page in a minute."),
-        this.categories, this.scenes),
+      el("section", { class: "effects" },
+        el("div", { class: "row" }, el("h2", { class: "grow" }, "Effects"), this.search,
+          admin ? el("button", { onclick: () => this.editEffect() }, "Make your own") : null),
+        this.tabs, this.effects, this.effectNote),
     );
     this.drawScope();
     this.showLive();
@@ -1137,7 +1281,7 @@ class EavesPanel extends EavesBase {
     this.view.setPicked(this.chosen);
     this.scopeBox.replaceChildren(...[
       el("h2", {}, "What to change"),
-      el("div", { class: "chips choice" },
+      el("div", { class: "chips choice scopes" },
         chip("Whole house", !scope, () => this.setScope(null)),
         ...parts.map((p) => chip(p.name, scope?.ref === p.ref, () => this.setScope({ ref: p.ref }))),
         chip("Pick bulbs", Boolean(picking), () => this.setScope({ bulbs: new Set(this.chosen ?? []) }))),
@@ -1148,7 +1292,7 @@ class EavesPanel extends EavesBase {
         })),
         el("button", { disabled: !picking.size, onclick: () => this.setScope({ bulbs: new Set() }) }, "Clear"),
         admin ? el("button", { disabled: !picking.size, onclick: () => this.editGroup({ bulbs: this.chosen }) }, "Save as a group") : null) : null,
-      el("p", { class: "muted under-chips" }, picking
+      el("p", { class: `muted under-chips${picking ? "" : " tip"}` }, picking
         ? "Tap bulbs in the picture to add or remove them, or drag along them."
         : "Tap a part of the house in the picture to change only that part. The rest stays as it is."),
     ].filter(Boolean));
@@ -1157,8 +1301,6 @@ class EavesPanel extends EavesBase {
       : name ? `These colors change only ${name}.` : "These colors change only the picked bulbs.";
     this.darken.hidden = !scope;
     this.darken.textContent = name ? `Turn off ${name}` : "Turn off these bulbs";
-    this.sceneBox.hidden = Boolean(scope);
-    this.wholeOnly.hidden = !scope;
     this.update();
   }
 
@@ -1269,6 +1411,7 @@ class EavesPanel extends EavesBase {
         }), effect.gap || bounce ? "Fading tail" : "Blend the colors into each other") : null,
       ].filter(Boolean));
     };
+    const inGroups = new Set(light.collections.filter((c) => given && c.effects.includes(given.name)).map((c) => c.id));
     const kindBox = el("div");
     const listKinds = () => kindBox.replaceChildren(choice("Movement", Object.entries(KINDS).map(([id, k]) => [id, k.label]), effect.kind,
       (id) => { effect.kind = id; listSettings(); draw(); }));
@@ -1280,7 +1423,7 @@ class EavesPanel extends EavesBase {
     const finish = async (request, done) => {
       save.disabled = true;
       try {
-        light.favorites = (await request()).favorites;
+        Object.assign(light, await request());
         // What the page knows, without loading everything again.
         const own = light.own.map((e) => e.name);
         done();
@@ -1298,7 +1441,17 @@ class EavesPanel extends EavesBase {
         ev.preventDefault();
         effect.name = name.value.trim();
         if (!effect.name) return fail("Give the effect a name.");
-        await finish(() => this.ask("save_effect", { entry_id: light.entry_id, effect }), () => {
+        await finish(async () => {
+          const lists = await this.ask("save_effect", { entry_id: light.entry_id, effect });
+          const collections = lists.collections.map((c) => {
+            if (inGroups.has(c.id) === c.effects.includes(effect.name)) return c;
+            return { ...c, effects: inGroups.has(c.id) ? [...c.effects, effect.name] : c.effects.filter((n) => n !== effect.name) };
+          });
+          if (collections.some((c, i) => c !== lists.collections[i])) {
+            await this.ask("save_collections", { entry_id: light.entry_id, collections });
+          }
+          return { ...lists, collections };
+        }, () => {
           light.own = given ? light.own.map((e) => (e.id === effect.id ? effect : e)) : [...light.own, effect];
         });
         // Ready to turn on, unless it is what the lights show already.
@@ -1321,7 +1474,16 @@ class EavesPanel extends EavesBase {
     }, label))),
     el("h3", {}, "Colors"), colorRow,
     el("div", { class: "colors small part" }, wheel.root, presets),
-    el("h3", {}, "Movement"), kindBox, settings, problem,
+    el("h3", {}, "Movement"), kindBox, settings,
+    light.collections.length ? el("h3", {}, "Effect groups") : null,
+    light.collections.length ? el("div", { class: "chips choice" }, ...light.collections.map((c) => el("button", {
+      type: "button", "aria-pressed": String(inGroups.has(c.id)),
+      onclick: (ev) => {
+        inGroups[inGroups.has(c.id) ? "delete" : "add"](c.id);
+        ev.target.setAttribute("aria-pressed", String(inGroups.has(c.id)));
+      },
+    }, c.name))) : null,
+    problem,
     el("div", { class: "row actions" },
       given ? el("button", {
         type: "button",
@@ -1340,28 +1502,100 @@ class EavesPanel extends EavesBase {
   }
 
   listEffects() {
-    const { favorites, animations, scenes, categories } = this.light;
+    const admin = this._hass.user?.is_admin;
     const find = this.search.value.trim().toLowerCase();
-    const known = favorites.filter((n) => animations.includes(n) || (!this.scope && scenes.includes(n)));
-    this.favoriteBox.hidden = !known.length;
-    this.favorites.replaceChildren(...known.map((n) => this.chip(n)));
-    this.animations.replaceChildren(...animations.map((n) => this.chip(n)));
-    // A search looks everywhere, whichever category is open.
-    const open = !find && categories.has(this.category) ? this.category : null;
-    this.categories.replaceChildren(...["All", ...categories.keys()].map((name) => el("button", {
-      "aria-pressed": String(name === (open ?? "All")),
-      onclick: () => { this.category = name; this.search.value = ""; this.listEffects(); },
-    }, name)));
-    this.categories.hidden = categories.size < 2;
-    const groups = [...categories]
-      .filter(([name]) => !open || name === open)
-      .map(([name, list]) => [name, list.filter((n) => n.toLowerCase().includes(find))])
-      .filter(([, list]) => list.length);
-    this.scenes.replaceChildren(...groups.flatMap(([name, list]) => [
-      open || categories.size < 2 ? null : el("h3", {}, name),
-      el("div", { class: "chips" }, ...list.map((n) => this.chip(n))),
-    ].filter(Boolean)));
-    if (find && !groups.length) this.scenes.replaceChildren(el("p", { class: "muted" }, "No scenes match."));
+    const tabs = this.effectTabs(!this.scope).filter((t) => t.effects.length || t.group);
+    // A search looks everywhere, whichever tab is open.
+    const open = find ? null : tabs.find((t) => t.id === this.effectTab) ?? tabs[0];
+    const shown = open ? open.effects
+      : [...new Set(tabs.flatMap((t) => t.effects))].filter((n) => n.toLowerCase().includes(find));
+    const scroll = this.tabs.scrollLeft;
+    this.tabs.replaceChildren(...[
+      ...tabs.map((t) => el("button", {
+        "aria-pressed": String(t === open),
+        onclick: (ev) => {
+          this.effectTab = t.id;
+          this.search.value = "";
+          this.listEffects();
+          this.tabs.querySelector("[aria-pressed=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+        },
+      }, t.name)),
+      admin ? el("button", { class: "new", onclick: () => this.editCollection() }, "+ Group") : null,
+    ].filter(Boolean));
+    this.tabs.scrollLeft = scroll;
+    this.effects.replaceChildren(...[
+      ...shown.map((n) => this.chip(n)),
+      admin && open?.group ? el("button", { class: "new", onclick: () => this.editCollection(open.group) }, "Edit group") : null,
+    ].filter(Boolean));
+    const notes = [];
+    if (find && !shown.length) notes.push("Nothing matches.");
+    if (open?.group && !shown.length) notes.push(this.scope ? "Nothing in this group can be shown on a part." : "This group is still empty.");
+    if (this.scope) notes.push("Govee scenes always cover the whole house. Pick Whole house above to use them.");
+    else if (!this.light.scenes.length) notes.push("The scene list hasn't been downloaded yet. Reload this page in a minute.");
+    this.effectNote.textContent = notes.join(" ");
+    this.effectNote.hidden = !notes.length;
+  }
+
+  /** Put effects together under a name of your own. */
+  editCollection(given = null) {
+    const { light } = this;
+    const group = structuredClone(given ?? { id: newId(), name: "", effects: [], card: true });
+    const name = el("input", { type: "text", maxLength: 40, value: group.name, "aria-label": "Name", placeholder: "Name, for example: Game day" });
+    const find = el("input", { type: "search", placeholder: "Find an effect", "aria-label": "Find an effect", oninput: () => list() });
+    const chosen = el("div", { class: "chips" });
+    const others = el("div", { class: "chips picklist" });
+    const all = [...light.animations, ...light.scenes];
+    const toggle = (n) => {
+      group.effects = group.effects.includes(n) ? group.effects.filter((other) => other !== n) : [...group.effects, n];
+      list();
+    };
+    const list = () => {
+      chosen.replaceChildren(...(group.effects.length
+        ? group.effects.map((n) => el("button", { type: "button", "aria-pressed": "true", "aria-label": `Take out ${n}`, onclick: () => toggle(n) }, `${n} ✕`))
+        : [el("span", { class: "muted" }, "Tap effects below to add them.")]));
+      const text = find.value.trim().toLowerCase();
+      others.replaceChildren(...all.filter((n) => !group.effects.includes(n) && n.toLowerCase().includes(text))
+        .map((n) => el("button", { type: "button", onclick: () => toggle(n) }, n)));
+    };
+    const problem = el("p", { class: "problem", role: "alert", hidden: true });
+    const save = el("button", { class: "main" }, "Save");
+    const store = async (collections, tab) => {
+      save.disabled = true;
+      try {
+        await this.ask("save_collections", { entry_id: light.entry_id, collections });
+        light.collections = collections;
+        this.effectTab = tab;
+        dialog.close();
+        this.listEffects();
+      } catch (err) {
+        problem.textContent = err.message;
+        problem.hidden = false;
+      }
+      save.disabled = false;
+    };
+    const rest = light.collections.filter((c) => c.id !== group.id);
+    const form = el("form", {
+      onsubmit: (ev) => {
+        ev.preventDefault();
+        group.name = name.value.trim();
+        problem.textContent = "Give the group a name.";
+        problem.hidden = Boolean(group.name);
+        if (!group.name) return;
+        store(given ? light.collections.map((c) => (c.id === group.id ? group : c)) : [...rest, group], `group:${group.id}`);
+      },
+    },
+    el("h2", {}, given ? "Edit effect group" : "New effect group"), name,
+    el("label", { class: "row check part" }, el("input", {
+      type: "checkbox", checked: group.card, onchange: (ev) => { group.card = ev.target.checked; },
+    }), "Show on the dashboard card"),
+    el("h3", {}, "In this group"), el("div", { class: "choice" }, chosen),
+    el("div", { class: "part" }, find), others, problem,
+    el("div", { class: "row actions" },
+      given ? el("button", { type: "button", onclick: () => store(rest, null) }, "Delete group") : null,
+      el("span", { class: "grow" }),
+      el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
+    const dialog = this.openDialog("Effect group", () => {}, form);
+    list();
   }
 
   async star(name) {
@@ -1447,8 +1681,14 @@ class EavesPanel extends EavesBase {
 
   buildHouse() {
     // Unsaved changes are kept while looking at another tab.
-    if (!this.changed) this.draft = structuredClone(this.light.house);
+    if (!this.changed) {
+      this.draft = { ...this.light.house, pieces: placed(this.light.house.pieces) };
+      this.chosenId = null;
+    }
     this.makeView("Your house, one color per piece");
+    this.view.root.classList.add("building");
+    this.view.grab = (ev) => this.grabPiece(ev);
+    this.detail = el("div", { class: "row bar detail" });
     this.placed = el("div", { class: "grow" });
     this.pieces = el("ol", { class: "pieces" });
     this.saveButton = el("button", { class: "main", onclick: () => this.saveHouse() }, "Save");
@@ -1458,9 +1698,12 @@ class EavesPanel extends EavesBase {
     this.labelCheck();
     this.main.append(
       el("section", { class: "stage" },
-        this.view.box,
-        el("div", { class: "row bar" }, this.placed, this.undo, this.check, this.saveButton),
-        el("p", { class: "muted under" }, "Show on my lights colors each piece on the real lights as it is here, so you can see which bulbs belong to it.")),
+        this.view.box, this.detail,
+        el("div", { class: "row bar" }, this.placed, this.undo, this.check, this.saveButton)),
+      el("section", {}, el("h2", {}, "Add a piece"),
+        el("p", { class: "muted" }, "Drag one into the picture. On a straight run it becomes part of that run; anywhere else it stands on its own, such as a second peak above another. Tapping one adds it too."),
+        el("div", { class: "chips palette" }, ...Object.keys(PIECES).map((type) => this.paletteChip(type))),
+        el("p", { class: "muted under-chips" }, "Show on my lights colors each piece on the real lights as it is here, so you can see which bulbs belong to it.")),
       el("section", {}, el("h2", {}, "Drawing"),
         choice("Drawing", [["flat", "Flat"], ["3d", "3D"]], this.draft.view ?? "flat", (id) => {
           this.draft.view = id;
@@ -1472,16 +1715,15 @@ class EavesPanel extends EavesBase {
         el("h3", {}, "Start from a shape"),
         el("p", { class: "muted" }, "This replaces the pieces below. Bulbs are shared out, then you can adjust them. Groups and calendar rules lose pieces that the new shape doesn't have."),
         this.templates = el("div", { class: "chips" })),
-      el("section", {}, el("h2", {}, "Pieces, in order from bulb 1"),
-        el("p", { class: "muted" }, "Drag a piece by its dots to move it."),
+      this.joinedBox(),
+      el("details", { class: "box", open: this.listOpen ?? false, ontoggle: (ev) => { this.listOpen = ev.target.open; } },
+        el("summary", {}, "All pieces, in order from bulb 1"),
+        el("p", { class: "muted under-chips" }, "Exact numbers for every piece. Drag one by its dots to change the order the string runs in."),
         el("label", { class: "row check" }, el("input", {
           type: "checkbox", checked: this.draft.from_right,
           onchange: (ev) => { this.draft.from_right = ev.target.checked; this.edited(); },
         }), "Bulb 1 is on the right, seen from the street"),
-        this.pieces,
-        el("p", { class: "muted" }, "Is there more than one string, or does a part hang in front of or above another? Add a New string where the next one starts, and say where that is. Its bulbs count on from the string before it."),
-        el("div", { class: "chips" }, ...Object.entries(PIECES).map(([type, info]) =>
-          el("button", { onclick: () => this.addPiece(type) }, `+ ${info.label}`)))),
+        this.pieces),
       this.groupBox = el("section"),
     );
     this.listTemplates();
@@ -1491,7 +1733,326 @@ class EavesPanel extends EavesBase {
 
   get solid() { return this.draft.view === "3d"; }
 
+  /** Other controllers whose string is on the same house. */
+  joinedBox() {
+    const { light } = this;
+    const main = this.lights.find((l) => l.entry_id === light.joined_to);
+    const others = this.lights.filter((l) => l !== light);
+    const box = el("section", {}, el("h2", {}, "Lights on this house"));
+    if (!others.length) {
+      box.append(el("p", { class: "muted last" }, "Is there another string with its own controller? Add it under Settings → Devices & services → Govee Eave Lights first. Then you can join it here."));
+      return box;
+    }
+    const join = async (other, on, button) => {
+      if (this.changed) return this.say("Save or undo your changes to the house first.");
+      if (!on && !window.confirm(`Take ${other.name} out of this house? Its pieces here are removed.`)) return undefined;
+      button.disabled = true;
+      try {
+        await this.stopShowing();
+        await this.ask("save_joined", { entry_id: light.entry_id, other: other.entry_id, join: on });
+        this.unsubscribe();
+        this.started = false;
+        this.plan = this.scope = null;
+        await this.start();
+        this.say(on ? `${other.name} is part of this house now. Drag its pieces where they belong.` : `${other.name} is on its own again.`);
+      } catch (err) {
+        button.disabled = false;
+        this.say(err.message);
+      }
+      return undefined;
+    };
+    if (main) {
+      box.append(el("p", { class: "muted last" }, `These lights are part of ${main.name}, and are controlled and scheduled there. Pick ${main.name} at the top to change that.`));
+      return box;
+    }
+    box.append(
+      el("p", { class: "muted" }, "Join another set of lights to show and control everything as one house. Bulbs count on from one string to the next, whatever their lengths. The calendar of these lights then runs both."),
+      el("ul", { class: "list" }, ...others.map((other) => {
+        const on = light.joined.includes(other.entry_id);
+        const elsewhere = !on && (other.joined_to || other.joined.length);
+        const button = el("button", { disabled: Boolean(elsewhere) || !other.lights, onclick: () => join(other, !on, button) }, on ? "Take out" : "Join");
+        return el("li", {}, el("div", { class: "grow" }, el("strong", {}, other.name), el("div", { class: "muted" },
+          !other.lights ? "Set its number of bulbs first" : elsewhere ? "Already joined to other lights" : `${other.own_lights} bulbs`)), button);
+      })));
+    return box;
+  }
+
+  // Dragging in the picture ...........................................................
+
+  /** The pieces after a change, with everything redrawn. */
+  setPieces(pieces, chosenId = this.chosenId) {
+    this.draft.pieces = pieces;
+    joinEnds(this.draft);
+    this.chosenId = chosenId;
+    this.edited();
+    this.listPieces();
+  }
+
+  get chosenIndex() { return this.draft.pieces.findIndex((p) => p.id === this.chosenId); }
+
+  /** Where piece i starts, as the `at` that keeps it there. */
+  spotOf(i) {
+    const space = layout3d(this.draft).starts[i];
+    if (this.solid) return space;
+    const { right, up } = layout(this.draft).starts[i];
+    return { ...space, right, up };
+  }
+
+  grabPiece(ev) {
+    if (ev.button || this.drag) return Boolean(this.drag);
+    const hit = this.view.pieceAt(ev);
+    if (!hit) {
+      this.chosenId = null;
+      this.view.setChosen(-1);
+      this.drawDetail();
+      return false;
+    }
+    const piece = this.draft.pieces[hit.index];
+    this.chosenId = piece.id;
+    this.view.setChosen(hit.index);
+    this.drawDetail();
+    const { root } = this.view;
+    root.setPointerCapture(ev.pointerId);
+    const from = this.view.pointer(ev);
+    this.drag = { index: hit.index, base: structuredClone(this.draft.pieces), at: [ev.clientX, ev.clientY] };
+    const drag = this.drag;
+    const onmove = (e) => {
+      if (e.pointerId !== ev.pointerId) return;
+      if (!drag.moving && Math.hypot(e.clientX - drag.at[0], e.clientY - drag.at[1]) < 6) return;
+      drag.moving = true;
+      this.view.hold = true;
+      const to = this.view.pointer(e);
+      this.movePiece(drag, this.view.moveBy([to[0] - from[0], to[1] - from[1]], this.draft.from_right));
+    };
+    const finish = (e) => {
+      if (e.pointerId !== ev.pointerId) return;
+      root.removeEventListener("pointermove", onmove);
+      for (const name of ["pointerup", "pointercancel"]) root.removeEventListener(name, finish);
+      this.drag = null;
+      this.view.hold = false;
+      if (drag.moving) this.setPieces(e.type === "pointerup" ? this.draft.pieces : drag.base);
+    };
+    root.addEventListener("pointermove", onmove);
+    for (const name of ["pointerup", "pointercancel"]) root.addEventListener(name, finish);
+    return true;
+  }
+
+  /** Along a straight run a piece slides, taking bulbs from one side for the other. Pulled away
+   *  from it, it comes loose and everything else stays where it is. */
+  movePiece({ index, base }, by) {
+    const pieces = structuredClone(base);
+    this.draft.pieces = pieces;
+    const piece = pieces[index];
+    const [before, after] = [pieces[index - 1], pieces[index + 1]];
+    const run = (p) => p?.type === "straight" && !p.dark;
+    if (!piece.at && run(before) && run(after) && !after.at && Math.abs(by.up) < 4) {
+      const { heading } = (this.solid ? layout3d : layout)(this.draft).starts[index];
+      const h = (heading * Math.PI) / 180;
+      const steps = Math.max(-before.bulbs, Math.min(after.bulbs, Math.round(by.right * Math.cos(h) + by.back * Math.sin(h))));
+      before.bulbs += steps;
+      after.bulbs -= steps;
+    } else {
+      const next = pieces.findIndex((p, i) => i > index && p.type !== "string");
+      const stay = next > 0 && !pieces[next].at ? this.spotOf(next) : null;
+      const start = this.spotOf(index);
+      for (const key of ["right", "up", "back"]) start[key] += by[key];
+      piece.at = start;
+      if (stay) pieces[next].at = stay;
+      this.snap(index);
+      for (const p of [piece, pieces[next]]) {
+        if (p?.at) for (const key of ["right", "up", "back"]) p.at[key] = Math.round(p.at[key] * 100) / 100;
+      }
+    }
+    this.edited();
+  }
+
+  /** Ends that nearly touch are put together; otherwise line up with the middle or height of another. */
+  snap(index) {
+    const { starts, ends } = (this.solid ? layout3d : layout)(this.draft);
+    const { at } = this.draft.pieces[index];
+    const near = Math.max(1.2, this.view.root.viewBox.baseVal.width / 50);
+    const keys = this.solid ? ["right", "up", "back"] : ["right", "up"];
+    let best = null;
+    const others = starts.map((s, i) => [s, ends[i]]).filter((_, i) => i !== index && this.view.lines[i]?.length > 1);
+    for (const mine of [starts[index], ends[index]]) {
+      for (const other of others.flat()) {
+        const size = Math.hypot(...keys.map((key) => other[key] - mine[key]));
+        if (size < (best?.size ?? near)) best = { size, by: keys.map((key) => other[key] - mine[key]) };
+      }
+    }
+    if (best) {
+      keys.forEach((key, i) => { at[key] += best.by[i]; });
+      return;
+    }
+    const middle = ([s, e], key) => (s[key] + e[key]) / 2;
+    const mine = [starts[index], ends[index]];
+    for (const key of keys) {
+      const found = others.map((other) => middle(other, key) - middle(mine, key)).sort((a, b) => Math.abs(a) - Math.abs(b))[0];
+      if (Math.abs(found) < near * 0.7) at[key] += found;
+    }
+  }
+
+  paletteChip(type) {
+    let drag = null;
+    const stop = () => {
+      drag?.ghost?.remove();
+      drag = null;
+      this.view.setChosen(this.chosenIndex);
+    };
+    const inPicture = (ev) => {
+      const box = this.view.root.getBoundingClientRect();
+      return ev.clientX >= box.left && ev.clientX <= box.right && ev.clientY >= box.top && ev.clientY <= box.bottom;
+    };
+    const button = el("button", {
+      type: "button",
+      onpointerdown: (ev) => {
+        if (ev.button) return;
+        button.setPointerCapture(ev.pointerId);
+        drag = { at: [ev.clientX, ev.clientY] };
+      },
+      onpointermove: (ev) => {
+        if (!drag) return;
+        if (!drag.ghost) {
+          if (Math.hypot(ev.clientX - drag.at[0], ev.clientY - drag.at[1]) < 6) return;
+          drag.ghost = el("div", { class: "ghost" }, button.textContent);
+          this.main.append(drag.ghost);
+        }
+        drag.ghost.style.transform = `translate(${ev.clientX}px, ${ev.clientY}px)`;
+        this.view.setChosen(inPicture(ev) ? this.runAt(ev)?.index ?? -1 : -1);
+      },
+      onpointerup: (ev) => {
+        const { ghost } = drag ?? {};
+        const inside = ghost && inPicture(ev);
+        button.dropped = Boolean(ghost); // the click that follows isn't a tap
+        stop();
+        if (inside) this.dropPiece(type, ev);
+      },
+      onpointercancel: stop,
+      onclick: () => {
+        if (!button.dropped) this.addPiece(type);
+        button.dropped = false;
+      },
+    }, `+ ${PIECES[type].short ?? PIECES[type].label}`);
+    return button;
+  }
+
+  /** The straight run under the pointer, if there is one. */
+  runAt(ev) {
+    const hit = this.view.pieceAt(ev, 3);
+    return hit && this.draft.pieces[hit.index].type === "straight" ? hit : null;
+  }
+
+  newPiece(type) { return { id: newId(), type, bulbs: 0, angle: 35, length: 4 }; }
+
+  dropPiece(type, ev) {
+    const piece = this.newPiece(type);
+    const hit = type === "string" ? null : this.runAt(ev);
+    if (hit) return this.setPieces(splitRun(this.draft.pieces, hit.index, hit.share, piece), piece.id);
+    if (!PIECES[type].bulbs && type !== "string") return this.say("Drop this on a straight run, or tap it to add it at the end.");
+    const line = this.view.lines.find((l) => l.length) ?? [[0, 0]];
+    const first = (this.solid ? layout3d : layout)(this.draft).starts[Math.max(0, this.view.lines.indexOf(line))];
+    const to = this.view.pointer(ev);
+    const by = this.view.moveBy([to[0] - line[0][0], to[1] - line[0][1]], this.draft.from_right);
+    const middle = { right: first.right + by.right, up: first.up + by.up, back: first.back + by.back };
+    let heading = this.solid ? (Math.round(turned / 90) % 4) * 90 : 0;
+    if (this.draft.from_right && heading % 180) heading = 360 - heading;
+    return this.addFree(type, piece, middle, heading);
+  }
+
+  /** On its own, around a middle: with the bulbs that are left, or without lights. */
+  addFree(type, piece, middle, heading = 0, pieces = [...this.draft.pieces]) {
+    if (type === "string") {
+      if (this.left < 1) return this.say("Every bulb has a place. Take some off a piece first, so the new string has bulbs.");
+      pieces.push(piece);
+      return this.addFree("straight", this.newPiece("straight"), middle, heading, pieces);
+    }
+    const lit = this.left > 0;
+    const size = lit ? Math.min(12, this.left) : 12;
+    Object.assign(piece, lit ? { bulbs: size } : { dark: true, length: size });
+    const a = (piece.angle * Math.PI) / 180;
+    const wide = { straight: 1, up: 0, down: 0 }[type] ?? Math.cos(a);
+    const h = (heading * Math.PI) / 180;
+    piece.at = {
+      right: middle.right - (Math.cos(h) * wide * size) / 2, up: middle.up, back: middle.back - (Math.sin(h) * wide * size) / 2,
+      heading, to_left: false,
+    };
+    this.draft.pieces = [...pieces, piece];
+    this.snap(pieces.length);
+    for (const key of ["right", "up", "back"]) piece.at[key] = Math.round(piece.at[key] * 100) / 100;
+    this.setPieces(this.draft.pieces, piece.id);
+    if (!lit) this.say("Every bulb has a place already, so this one has no lights. Tick Lights to give it some.");
+    return undefined;
+  }
+
+  /** More or fewer bulbs on a piece. A straight run next to it makes up for it. */
+  resizePiece(piece, by) {
+    if (piece.dark) {
+      piece.length = Math.max(1, Math.min(250, piece.length + by));
+    } else {
+      const { pieces } = this.draft;
+      const i = pieces.indexOf(piece);
+      if (piece.bulbs + by < 1) return;
+      const besides = [pieces[i + 1]?.at ? null : pieces[i + 1], piece.at ? null : pieces[i - 1]]
+        .filter((p) => p?.type === "straight" && !p.dark);
+      const giver = besides.find((p) => p.bulbs - by >= 1);
+      piece.bulbs += by;
+      if (giver && (by < 0 || this.left < 0)) giver.bulbs -= by;
+    }
+    this.setPieces(this.draft.pieces);
+  }
+
+  setLit(piece, lit) {
+    if (lit) {
+      delete piece.dark;
+      piece.bulbs = Math.max(1, Math.round(piece.length));
+    } else {
+      Object.assign(piece, { dark: true, length: Math.max(1, piece.bulbs), bulbs: 0 });
+    }
+    this.setPieces(this.draft.pieces);
+  }
+
+  removePiece(piece) {
+    const { pieces } = this.draft;
+    const i = pieces.indexOf(piece);
+    // What was put somewhere by hand keeps its place for what comes after it.
+    const next = pieces.slice(i + 1).find((p) => p.type !== "string");
+    if (piece.at && next && !next.at) next.at = piece.at;
+    this.setPieces(pieces.filter((p) => p !== piece), null);
+  }
+
+  /** The piece picked in the picture, right below it. */
+  drawDetail() {
+    const piece = this.draft.pieces[this.chosenIndex];
+    if (!piece) {
+      this.detail.replaceChildren(el("p", { class: "muted last" }, "Tap a piece to change it. Drag it to move it."));
+      return;
+    }
+    const info = PIECES[piece.type];
+    const size = piece.dark ? piece.length : piece.bulbs;
+    this.detail.replaceChildren(...[
+      el("span", { class: "dot", style: `background:#${this.pieceColors()[this.chosenIndex] ?? OFF}` }),
+      el("strong", { class: "grow" }, piece.name || info.short || info.label),
+      info.bulbs ? el("span", { class: "stepper" },
+        el("button", { "aria-label": "Smaller", onclick: () => this.resizePiece(piece, -1) }, "−"),
+        el("span", {}, `${size} ${piece.dark ? "wide" : size === 1 ? "bulb" : "bulbs"}`),
+        el("button", { "aria-label": "Larger", onclick: () => this.resizePiece(piece, 1) }, "+")) : null,
+      info.angle ? el("label", { class: "field" }, "Slope", el("input", {
+        type: "range", min: 5, max: 75, value: piece.angle ?? 35, "aria-label": "Slope in degrees",
+        oninput: (ev) => { piece.angle = Number(ev.target.value); this.edited(); },
+        onchange: () => this.listPieces(),
+      })) : null,
+      info.bulbs ? el("label", { class: "row check" }, el("input", {
+        type: "checkbox", checked: !piece.dark, onchange: (ev) => this.setLit(piece, ev.target.checked),
+      }), "Lights") : null,
+      el("button", { disabled: this.draft.pieces.length === 1, onclick: () => this.removePiece(piece) }, "Remove"),
+    ].filter(Boolean));
+  }
+
   listTemplates() {
+    if (this.light.joined.length) {
+      this.templates.replaceChildren(el("span", { class: "muted" }, "Not while several sets of lights are joined."));
+      return;
+    }
     this.templates.replaceChildren(...Object.entries(this.solid ? TEMPLATES_3D : TEMPLATES).map(([name, shape]) =>
       el("button", { onclick: () => this.useTemplate(shape) }, name)));
   }
@@ -1592,9 +2153,24 @@ class EavesPanel extends EavesBase {
     return this.light.lights - this.draft.pieces.reduce((sum, p) => sum + p.bulbs, 0);
   }
 
+  /** Each controller has its own bulbs, so its pieces have to add up before the next one starts. */
+  get mismatch() {
+    const { light, draft } = this;
+    if (!light.joined.length) return null;
+    const strings = [light, ...light.joined.map((id) => this.lights.find((l) => l.entry_id === id)).filter(Boolean)];
+    const sums = [0];
+    for (const piece of draft.pieces) {
+      if (piece.id === `joined-${strings[sums.length]?.entry_id}`) sums.push(0);
+      sums[sums.length - 1] += piece.bulbs;
+    }
+    if (sums.length !== strings.length) return "The joined strings are out of order. Undo your changes to fix that.";
+    const i = strings.findIndex((l, n) => (n === strings.length - 1 ? sums[n] > l.own_lights : sums[n] !== l.own_lights));
+    return i < 0 ? null : `${strings[i].name}: ${sums[i]} of its ${strings[i].own_lights} bulbs placed. ${sums[i] > strings[i].own_lights ? "Take some off its pieces." : "Place the rest too."}`;
+  }
+
   pieceColors() {
     let lit = 0;
-    return this.draft.pieces.map((p) => (PIECES[p.type].bulbs ? PIECE_COLORS[lit++ % PIECE_COLORS.length] : null));
+    return this.draft.pieces.map((p) => (PIECES[p.type].bulbs && !p.dark ? PIECE_COLORS[lit++ % PIECE_COLORS.length] : null));
   }
 
   edited() {
@@ -1610,12 +2186,13 @@ class EavesPanel extends EavesBase {
     const colors = this.pieceColors();
     this.view.setHouse(this.draft);
     this.view.setColors(this.view.owner.map((index) => colors[index]));
-    const left = this.left;
+    this.view.setChosen(this.chosenIndex);
+    const { left, mismatch } = this;
     this.placed.replaceChildren(
       el("strong", {}, `${this.light.lights - left} of ${this.light.lights} bulbs placed`),
-      el("div", { class: "muted" }, left > 0 ? `${left} left to place.`
+      el("div", { class: "muted" }, mismatch ?? (left > 0) ? mismatch ?? `${left} left to place.`
         : left < 0 ? `${-left} too many. Take some off a piece.` : "Every bulb has a place."));
-    this.saveButton.disabled = !this.changed || left < 0;
+    this.saveButton.disabled = !this.changed || left < 0 || Boolean(mismatch);
     this.undo.hidden = !this.changed;
     for (const button of this.pieces.querySelectorAll(".rest")) button.hidden = left === 0;
   }
@@ -1625,20 +2202,21 @@ class EavesPanel extends EavesBase {
     const list = this.draft.pieces;
     this.pieces.replaceChildren(...list.map((piece, i) => {
       const info = PIECES[piece.type];
-      const number = (label, key, min, max) => el("label", { class: "field" }, label, el("input", {
-        type: "number", min, max, value: piece[key] ?? 0,
+      const number = (label, key, min, max, on = piece) => el("label", { class: "field" }, label, el("input", {
+        type: "number", min, max, value: on[key] ?? 0,
         oninput: (ev) => {
           const value = Math.round(Number(ev.target.value));
           if (Number.isNaN(value) || ev.target.value === "" || value < min || value > max) return;
-          piece[key] = value;
+          on[key] = value;
           this.edited();
+          this.drawDetail();
         },
-        onchange: (ev) => { ev.target.value = piece[key] ?? 0; },
+        onchange: (ev) => { ev.target.value = on[key] ?? 0; },
       }));
-      const pick = (label, key, options, normal) => el("select", {
+      const pick = (label, options, value, onpick) => el("select", {
         "aria-label": label,
-        onchange: (ev) => { piece[key] = options[ev.target.selectedIndex][0]; this.edited(); },
-      }, ...options.map(([id, text]) => el("option", { selected: id === (piece[key] ?? normal) }, text)));
+        onchange: (ev) => { onpick(options[ev.target.selectedIndex][0]); this.edited(); },
+      }, ...options.map(([id, text]) => el("option", { selected: id === value }, text)));
       return el("li", { class: info.start ? "string" : "" },
         dragHandle(info.label, (from, to) => {
           this.draft.pieces = moved(list, from, to);
@@ -1650,35 +2228,51 @@ class EavesPanel extends EavesBase {
           type: "text", maxLength: 60, value: piece.name ?? "", placeholder: "Name (optional)", "aria-label": `Name of ${info.label}`,
           oninput: (ev) => { piece.name = ev.target.value.trim(); this.edited(); },
         }) : null),
-        info.bulbs ? number("Bulbs", "bulbs", 0, 255) : null,
-        info.bulbs ? el("button", {
+        info.bulbs ? (piece.dark ? number("Size", "length", 1, 250) : number("Bulbs", "bulbs", 0, 1000)) : null,
+        info.bulbs ? el("label", { class: "row check" }, el("input", {
+          type: "checkbox", checked: !piece.dark, onchange: (ev) => this.setLit(piece, ev.target.checked),
+        }), "Lights") : null,
+        info.bulbs && !piece.dark ? el("button", {
           class: "rest", title: "Make this piece take up exactly the bulbs that are left",
           onclick: () => { piece.bulbs = Math.max(0, piece.bulbs + this.left); this.edited(); this.listPieces(); },
         }, "Fit the rest") : null,
         info.angle ? number("Angle°", "angle", 5, 75) : null,
-        info.length ? number("Size", "length", 1, 60) : null,
-        piece.type === "corner" && this.solid ? pick("Kind of corner", "bend", BENDS, 90) : null,
-        info.start ? el("div", { class: "row place" },
-          number("Right", "right", -250, 250), number("Up", "up", -250, 250),
-          number("Back", "back", -250, 250),
-          this.solid ? pick("Side of the house", "side", SIDES, "front") : null,
-          pick("Direction", "to_left", [[false, "Goes to the right"], [true, "Goes to the left"]], false),
-          el("p", { class: "muted" }, "Where it starts, seen from where the first string starts and counted in bulb spacings. Less than 0 is left, lower or closer to the street.")) : null,
+        info.length ? number("Size", "length", 1, 250) : null,
+        piece.type === "corner" && this.solid ? pick("Kind of corner", BENDS, piece.bend ?? 90, (bend) => { piece.bend = bend; }) : null,
+        piece.at ? el("div", { class: "row place" },
+          number("Right", "right", -1000, 1000, piece.at), number("Up", "up", -1000, 1000, piece.at),
+          number("Back", "back", -1000, 1000, piece.at),
+          this.solid ? pick("Side of the house", SIDES.map(([, text], n) => [n * 90, text]), (piece.at.heading + (piece.at.to_left ? 180 : 0)) % 360,
+            (side) => { piece.at.heading = (side + (piece.at.to_left ? 180 : 0)) % 360; }) : null,
+          pick("Direction", [[false, "Goes to the right"], [true, "Goes to the left"]], Boolean(piece.at.to_left),
+            (left) => { if (left !== Boolean(piece.at.to_left)) Object.assign(piece.at, { to_left: left, heading: (piece.at.heading + 180) % 360 }); }),
+          i ? el("button", { onclick: () => { delete piece.at; this.setPieces(list); } }, "Follow the piece before") : null,
+          el("p", { class: "muted" }, "Where it starts, counted in bulb spacings from where bulb 1 starts. Less than 0 is left, lower or closer to the street."))
+          : info.bulbs ? el("button", {
+            onclick: () => { piece.at = this.spotOf(i); piece.at.up += 0.1; this.edited(); this.listPieces(); },
+          }, "Place by numbers") : null,
         el("span", { class: "tools" },
           el("button", {
-            "aria-label": `Remove ${info.label}`, disabled: list.length === 1,
-            onclick: () => { list.splice(i, 1); this.edited(); this.listPieces(); },
+            "aria-label": `Remove ${info.label}`, disabled: list.length === 1 || piece.id.startsWith("joined-"),
+            onclick: () => this.removePiece(piece),
           }, "✕")));
     }));
     this.drawDraft();
+    this.drawDetail();
   }
 
+  /** A tap: with the bulbs that are left, else in the middle of the picked or longest run. */
   addPiece(type) {
-    const bulbs = PIECES[type].bulbs ? Math.max(0, this.left) : 0;
-    const start = type === "string" ? { right: 0, up: 8, back: 0, side: "front", to_left: false } : {};
-    this.draft.pieces.push({ id: newId(), type, bulbs, angle: 35, length: 4, ...start });
-    this.edited();
-    this.listPieces();
+    const { pieces } = this.draft;
+    const piece = this.newPiece(type);
+    const top = (this.solid ? layout3d : layout)(this.draft).starts;
+    const above = { right: top[0].right + 8, up: Math.max(...top.map((s) => s.up)) + 12, back: top[0].back };
+    if (type === "string") return this.addFree(type, piece, above);
+    if (!PIECES[type].bulbs) return this.setPieces([...pieces, piece], piece.id);
+    if (this.left > 0) return this.setPieces([...pieces, { ...piece, bulbs: this.left }], piece.id);
+    const runs = pieces.map((p, i) => [p, i]).filter(([p]) => p.type === "straight" && !p.dark && p.bulbs >= 3);
+    const [run, index] = runs.find(([p]) => p.id === this.chosenId) ?? runs.sort(([a], [b]) => b.bulbs - a.bulbs)[0] ?? [];
+    return run ? this.setPieces(splitRun(pieces, index, 0.5, piece), piece.id) : this.addFree(type, piece, above);
   }
 
   useTemplate(shape) {
@@ -1697,6 +2291,8 @@ class EavesPanel extends EavesBase {
       left -= bulbs;
       return { ...same(type), type, bulbs, angle: 35, length: 4, ...more };
     });
+    this.draft.pieces = placed(this.draft.pieces);
+    this.chosenId = null;
     this.edited();
     this.listPieces();
   }
@@ -1935,7 +2531,7 @@ class EavesPanel extends EavesBase {
 
   /** Everything to pick a look with, on a picture of the house. Changes `look` itself. */
   lookFields(look) {
-    const { favorites, animations, categories } = this.light;
+    const { animations } = this.light;
     const known = [...animations, ...this.light.scenes];
     if (look.type === "effect" && !known.includes(look.effect)) look.effect = known[0] ?? "";
     const view = new HouseView("How it looks on your house");
@@ -1966,7 +2562,7 @@ class EavesPanel extends EavesBase {
         }))));
     };
     const colorBox = colorPicker(look);
-    const groups = [["Favorites", favorites.filter((n) => known.includes(n))], ["Animations", animations], ...categories];
+    const groups = this.effectTabs().map((t) => [t.name, t.effects]);
     const effect = el("select", { "aria-label": "Effect", onchange: (ev) => { look.effect = ev.target.value; show(); } },
       ...groups.filter(([, list]) => list.length).map(([label, list]) => el("optgroup", { label }, ...list.map((n) => el("option", { value: n }, n)))));
     if (look.effect) effect.value = look.effect;
@@ -2273,9 +2869,13 @@ const PANEL_STYLES = `
   nav button { opacity: .8; } nav button[aria-selected=true] { opacity: 1; border-color: currentColor; }
   main { max-width: 1000px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
   main > * { min-width: 0; }
-  section { background: var(--ha-card-background, var(--card-background-color)); border: 1px solid var(--divider-color); border-radius: 12px; padding: 16px; }
+  section, .box { background: var(--ha-card-background, var(--card-background-color)); border: 1px solid var(--divider-color); border-radius: 12px; padding: 16px; }
   p { margin: 0 0 12px; }
   .stage { padding: 8px; position: sticky; top: 0; z-index: 1; }
+  summary { font-size: 18px; font-weight: 500; cursor: pointer; }
+  .palette button { touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  .ghost { position: fixed; left: 0; top: 0; z-index: 3; pointer-events: none; margin: -44px 0 0 -30px; padding: 6px 14px; border-radius: 18px; background: var(--primary-color); color: var(--text-primary-color, #fff); width: fit-content; }
+  .detail { gap: 8px 12px; } .detail input[type=range] { width: 110px; } .stepper { display: inline-flex; align-items: center; gap: 8px; } .stepper button { padding: 0 14px; font-size: 20px; } .stepper span { min-width: 62px; text-align: center; }
   .bar { padding: 8px 8px 0; min-height: 52px; }
   section > .row + .chips { margin-top: 12px; }
   .colors { display: flex; align-items: center; gap: 24px; margin-top: 16px; }
@@ -2302,6 +2902,8 @@ const PANEL_STYLES = `
   .partrow { border-top: 1px solid var(--divider-color); padding: 12px 0; } .partrow .colors { margin: 12px 0 0; }
   .pieces input[type=text] { display: block; margin-top: 6px; max-width: 260px; }
   .place { flex-basis: 100%; padding-left: 36px; } .place p { flex-basis: 100%; margin: 0; } .pieces .string { border-top: 2px solid var(--primary-color); }
+  .mode { display: none; margin-top: 12px; } .effects .strip { margin-top: 12px; } .effects .strip + .chips { margin-top: 8px; }
+  .picklist { max-height: 32vh; overflow-y: auto; margin-top: 12px; padding: 3px; } input[type=search] { max-width: 100%; }
   .gear { font-size: 22px; line-height: 1; padding: 4px 12px; }
   .under { margin: 4px 8px 4px; } .last { margin-bottom: 0; }
   h2.grow { margin: 0; } .grow { flex: 1; min-width: 0; }
@@ -2323,7 +2925,7 @@ const PANEL_STYLES = `
   dialog { width: min(560px, calc(100vw - 16px)); max-height: calc(100dvh - 32px); padding: 16px; border: 1px solid var(--divider-color); border-radius: 16px; background: var(--ha-card-background, var(--card-background-color)); color: var(--primary-text-color); }
   dialog::backdrop { background: rgba(0,0,0,.55); }
   dialog .house { max-height: 22vh; }
-  .choice button[aria-pressed=true], .pickday[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .pickday[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
   .part { margin-top: 12px; } .part select { max-width: 100%; }
   .small .wheel { width: 130px; height: 130px; } .colors.small { margin: 0 0 12px; }
   .moment { margin-top: 8px; } .word { width: 44px; }
@@ -2332,7 +2934,7 @@ const PANEL_STYLES = `
   .problem { color: var(--error-color, #db4437); margin: 12px 0 0; } .actions { position: sticky; bottom: -16px; margin: 16px -16px -16px; padding: 12px 16px; background: inherit; border-top: 1px solid var(--divider-color); z-index: 1; }
   dialog form { background: inherit; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 12px 18px; border-radius: 8px; background: #323232; color: #fff; z-index: 2; }
-  @media (max-width: 600px) { main { padding: 8px; gap: 8px; } section { padding: 12px; } .stage .house { max-height: 30vh; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
+  @media (max-width: 600px) { .mode { display: block; } main:not(.effects-first) .effects, main.effects-first .colors { display: none; } .scopes { flex-wrap: nowrap; overflow-x: auto; padding: 3px 3px 8px; margin: 0 -3px; } .scopes > * { flex: none; } main { padding: 8px; gap: 8px; } section { padding: 12px; } .stage .house { max-height: 30vh; } .stage .house.building { max-height: 26vh; } .scopes ~ .tip { display: none; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
 `;
 
 class EavesCard extends EavesBase {
@@ -2350,7 +2952,7 @@ class EavesCard extends EavesBase {
 
   choose(lights) {
     const entity = this.config?.entity;
-    return entity ? lights.find((l) => l.entity_id === entity) : lights[0];
+    return entity ? lights.find((l) => l.entity_id === entity) : super.choose(lights);
   }
 
   say(text) { if (this.now) this.now.textContent = text; }
@@ -2360,7 +2962,7 @@ class EavesCard extends EavesBase {
     const card = el("ha-card");
     this.shadowRoot.replaceChildren(el("style", {}, STYLES, `
       ha-card { padding: 12px; display: grid; gap: 12px; }
-      .open { display: block; width: 100%; padding: 0; border: 0; text-align: left; }
+      .open { cursor: pointer; border-radius: 12px; } ha-card > * { min-width: 0; }
       .title { font-size: 18px; font-weight: 500; }`), card);
     if (!this.light) {
       card.append(this.config?.entity ? `${this.config.entity} isn't an eave light.` : "No Govee Eave Lights are set up.");
@@ -2368,18 +2970,22 @@ class EavesCard extends EavesBase {
     }
     this.now = el("span", { class: "muted" });
     this.chips = el("div", { class: "chips" });
+    this.tabs = el("div", { class: "strip choice", role: "group", "aria-label": "Effect groups" });
     this.makeView("Your house with its lights");
     this.view.setHouse(this.light.house);
     card.append(
       el("div", { class: "row" }, el("span", { class: "title grow" }, this.config?.title ?? this.light.name), this.now),
-      this.light.lights ? el("button", {
-        class: "open", "aria-label": "Open the Eave lights page",
-        onclick: () => {
+      this.light.lights ? el("div", {
+        class: "open", role: "link", tabindex: 0, "aria-label": "Open the Eave lights page",
+        onkeydown: (ev) => { if (ev.key === "Enter" && ev.target === ev.currentTarget) ev.target.click(); },
+        onclick: (ev) => {
+          // Not after turning the house.
+          if (this.view.dragged || ev.target.closest(".turn")) return;
           history.pushState(null, "", "/govee-eaves");
           window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
         },
       }, this.view.box) : "",
-      this.basics(), this.chips,
+      this.basics(), this.tabs, this.chips,
     );
     this.update();
     this.showLive();
@@ -2390,11 +2996,17 @@ class EavesCard extends EavesBase {
     this.syncBasics();
     const now = this.nowPlaying();
     this.now.textContent = now;
-    const { favorites, animations, scenes } = this.light;
-    const known = favorites.filter((n) => animations.includes(n) || scenes.includes(n));
-    this.chips.replaceChildren(...known.map((name) => el("span", { class: `chip${now === name ? " on" : ""}` },
+    const tabs = this.effectTabs().filter((t) => t.effects.length && (t.id === "favorites" || t.group?.card));
+    const open = tabs.find((t) => t.id === this.effectTab) ?? tabs[0];
+    this.tabs.hidden = tabs.length < 2;
+    const scroll = this.tabs.scrollLeft;
+    this.tabs.replaceChildren(...tabs.map((t) => el("button", {
+      "aria-pressed": String(t === open), onclick: () => { this.effectTab = t.id; this.update(); },
+    }, t.name)));
+    this.tabs.scrollLeft = scroll;
+    this.chips.replaceChildren(...(open?.effects ?? []).map((name) => el("span", { class: `chip${now === name ? " on" : ""}` },
       el("button", { class: "name", "aria-pressed": String(now === name), onclick: () => this.turn(true, { effect: name }) }, name))));
-    this.chips.hidden = !known.length;
+    this.chips.hidden = !open;
   }
 
   showLive() {
@@ -2408,14 +3020,27 @@ class EavesCard extends EavesBase {
 // carries the version (see panel.py).
 const VERSION = new URL(import.meta.url).searchParams.get("v") ?? "dev";
 const PANEL = `govee-eaves-panel-${VERSION.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-if (!customElements.get(PANEL)) customElements.define(PANEL, EavesPanel);
-if (!customElements.get("govee-eaves-card")) {
-  customElements.define("govee-eaves-card", EavesCard);
-  window.customCards = window.customCards || [];
+window.customCards = window.customCards || [];
+if (!window.customCards.some((card) => card.type === "govee-eaves-card")) {
   window.customCards.push({
     type: "govee-eaves-card",
     name: "Eave lights",
-    description: "Your house with its lights, on/off, brightness and favorite effects.",
+    description: "Your house with its lights, on/off, brightness, and your favorites and effect groups.",
     preview: true,
   });
 }
+// Home Assistant replaces the browser's list of elements while it starts. From the cache this
+// file can be here sooner, and what it adds before that isn't found on dashboards.
+Promise.race([
+  customElements.whenDefined("home-assistant"),
+  new Promise((resolve) => { setTimeout(resolve, 5000); }),
+]).then(() => {
+  for (const [name, element] of [[PANEL, EavesPanel], ["govee-eaves-card", EavesCard]]) {
+    if (window.customElements.get(name)) continue;
+    try {
+      window.customElements.define(name, element);
+    } catch (err) {
+      console.warn(`${name} is there already, from another version. Reload the page.`, err);
+    }
+  }
+});

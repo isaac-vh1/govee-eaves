@@ -126,7 +126,7 @@ async def test_use_everywhere(hass: HomeAssistant, controller, hass_ws_client) -
     await ask(client, "save_favorites", entry_id=entry.entry_id, favorites=["Mine", "Chase"])
     changed = {**effect, "name": "Ours", "colors": [list(B)]}
     answer = await save(client, entry, changed)
-    assert answer["result"] == {"favorites": ["Ours", "Chase"]}
+    assert answer["result"] == {"favorites": ["Ours", "Chase"], "collections": []}
     assert device.bulb_colors() == [B] * 6
     assert hass.states.get(MAIN).attributes["effect"] == "Ours"
     calendar = hass.data[CALENDARS][entry.entry_id]
@@ -151,7 +151,7 @@ async def test_use_everywhere(hass: HomeAssistant, controller, hass_ws_client) -
     delete = {"entry_id": entry.entry_id, "effect_id": "e1"}
     assert "Night" in (await ask(client, "delete_effect", **delete))["error"]["message"]
     await ask(client, "save_rules", entry_id=entry.entry_id, rules=[])
-    assert (await ask(client, "delete_effect", **delete))["result"] == {"favorites": ["Chase"]}
+    assert (await ask(client, "delete_effect", **delete))["result"]["favorites"] == ["Chase"]
     assert "Ours" not in device.animations
 
 
@@ -181,3 +181,26 @@ async def test_a_moving_effect_streams(hass: HomeAssistant, controller, hass_ws_
     await paint(client, entry, [1], {"type": "off"})
     assert device.mixed
     assert hass.states.get(MAIN).attributes["effect"] == "off"
+
+
+async def test_effect_groups(hass: HomeAssistant, controller, hass_ws_client) -> None:
+    entry = await setup(hass)
+    client = await hass_ws_client(hass)
+    await save(client, entry, make())
+
+    async def store(*groups):
+        return await ask(
+            client, "save_collections", entry_id=entry.entry_id, collections=list(groups)
+        )
+
+    async def listed():
+        return (await ask(client, "list"))["result"][0]["collections"]
+
+    game = {"id": "g", "name": "Game day", "effects": ["Mine", "Chase"]}
+    assert (await store(game))["success"]
+    assert await listed() == [{**game, "card": True}]
+    assert not (await store(game, game))["success"]
+    answer = await save(client, entry, make(name="Ours"))
+    assert answer["result"]["collections"][0]["effects"] == ["Ours", "Chase"]
+    await ask(client, "delete_effect", entry_id=entry.entry_id, effect_id="e1")
+    assert (await listed())[0]["effects"] == ["Chase"]

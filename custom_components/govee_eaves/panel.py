@@ -17,15 +17,15 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
 
 from . import effects, own, scene_view
-from .const import DOMAIN
+from .const import CONF_LIGHTS, DOMAIN
 from .device import GoveeEavesDevice
-from .groups import GROUPS_SCHEMA
+from .groups import GROUPS_SCHEMA, MAX_BULBS
 from .house import HOUSE_SCHEMA, UNLIT, Houses
 from .schedule import LOOK_SCHEMA, RULES_SCHEMA, Calendar, Slot
 
@@ -76,8 +76,56 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         ws_paint,
         ws_save_effect,
         ws_delete_effect,
+        ws_save_collections,
+        ws_save_joined,
     ):
         websocket_api.async_register_command(hass, command)
+
+
+def _different_ids(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len({item["id"] for item in items}) != len(items):
+        raise vol.Invalid("two groups have the same id")
+    return items
+
+
+# Effects put together under a name, shown as a tab on the page and the card.
+COLLECTIONS_SCHEMA = vol.All(
+    [
+        vol.Schema(
+            {
+                vol.Required("id"): vol.All(str, vol.Length(min=1, max=64)),
+                vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=40)),
+                vol.Optional("effects", default=list): vol.All(
+                    [vol.All(str, vol.Length(min=1, max=100))], vol.Length(max=200)
+                ),
+                vol.Optional("card", default=True): bool,
+            }
+        )
+    ],
+    vol.Length(max=50),
+    _different_ids,
+)
+
+
+def _lists(houses: Houses, entry_id: str) -> dict[str, Any]:
+    """What a change to an own effect can also have changed."""
+    return {
+        "favorites": houses.favorites(entry_id),
+        "collections": houses.get(entry_id, "collections", []),
+    }
+
+
+async def _replace_in_collections(
+    houses: Houses, entry_id: str, old: str, new: str | None
+) -> None:
+    collections = houses.get(entry_id, "collections", [])
+    if not any(old in item["effects"] for item in collections):
+        return
+    changed = [
+        {**item, "effects": [e for n in item["effects"] if (e := new if n == old else n)]}
+        for item in collections
+    ]
+    await houses.async_save(entry_id, "collections", changed)
 
 
 def _hex(colors: list) -> list[str | None]:
@@ -119,6 +167,10 @@ def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
                 "favorites": houses.favorites(entry.entry_id),
                 "groups": houses.get(entry.entry_id, "groups", []),
                 "own": list(device.own.values()),
+                "collections": houses.get(entry.entry_id, "collections", []),
+                "own_lights": device.lights,
+                "joined": houses.get(entry.entry_id, "joined", []),
+                "joined_to": houses.joined_to(entry.entry_id),
             }
         )
     connection.send_result(msg["id"], result)
@@ -149,9 +201,21 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
             },
         )
 
-    connection.subscriptions[msg["id"]] = async_dispatcher_connect(
-        hass, signal(msg["entry_id"]), send
-    )
+    @callback
+    def send_state(kind: str = "state") -> None:
+        if kind == "state":  # frames of a joined string come with the main ones
+            send()
+
+    listening = [async_dispatcher_connect(hass, signal(msg["entry_id"]), send)]
+    for other in hass.data[HOUSES].get(msg["entry_id"], "joined", []):
+        listening.append(async_dispatcher_connect(hass, signal(other), send_state))
+
+    @callback
+    def stop() -> None:
+        for remove in listening:
+            remove()
+
+    connection.subscriptions[msg["id"]] = stop
     connection.send_result(msg["id"])
     send()
 
@@ -164,7 +228,7 @@ def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
         # An own effect that isn't saved yet.
         vol.Optional("design"): own.EFFECT_SCHEMA,
         # For an animation on part of the run.
-        vol.Optional("count"): vol.All(int, vol.Range(min=1, max=255)),
+        vol.Optional("count"): vol.All(int, vol.Range(min=1, max=MAX_BULBS)),
     }
 )
 @websocket_api.async_response
@@ -224,7 +288,7 @@ async def ws_save_house(hass: HomeAssistant, connection, msg: dict[str, Any]) ->
         return
     house = msg["house"]
     for piece in house["pieces"]:
-        if piece["type"] in UNLIT:
+        if piece["type"] in UNLIT or piece.get("dark"):
             piece["bulbs"] = 0
     if sum(piece["bulbs"] for piece in house["pieces"]) > device.light_count:
         connection.send_error(
@@ -350,7 +414,7 @@ async def ws_save_groups(hass: HomeAssistant, connection, msg: dict[str, Any]) -
         vol.Required("type"): "govee_eaves/paint",
         vol.Required("entry_id"): str,
         vol.Required("bulbs"): vol.All(
-            [vol.All(int, vol.Range(min=1, max=255))], vol.Length(min=1, max=255)
+            [vol.All(int, vol.Range(min=1, max=MAX_BULBS))], vol.Length(min=1, max=MAX_BULBS)
         ),
         vol.Required("look"): LOOK_SCHEMA,
     }
@@ -409,8 +473,9 @@ async def ws_save_effect(hass: HomeAssistant, connection, msg: dict[str, Any]) -
     if old and old["name"] != effect["name"]:
         names = [effect["name"] if n == old["name"] else n for n in houses.favorites(entry_id)]
         await houses.async_save(entry_id, "favorites", names)
+        await _replace_in_collections(houses, entry_id, old["name"], effect["name"])
         await hass.data[CALENDARS][entry_id].async_rename_effect(old["name"], effect["name"])
-    connection.send_result(msg["id"], {"favorites": houses.favorites(entry_id)})
+    connection.send_result(msg["id"], _lists(houses, entry_id))
 
 
 @websocket_api.websocket_command(
@@ -441,5 +506,77 @@ async def ws_delete_effect(hass: HomeAssistant, connection, msg: dict[str, Any])
     await houses.async_save(entry_id, "effects", mine)
     names = [n for n in houses.favorites(entry_id) if n != gone["name"]]
     await houses.async_save(entry_id, "favorites", names)
+    await _replace_in_collections(houses, entry_id, gone["name"], None)
     await device.async_set_own(mine)
-    connection.send_result(msg["id"], {"favorites": names})
+    connection.send_result(msg["id"], _lists(houses, entry_id))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_collections",
+        vol.Required("entry_id"): str,
+        vol.Required("collections"): COLLECTIONS_SCHEMA,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_collections(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    if _device(hass, connection, msg) is None:
+        return
+    await hass.data[HOUSES].async_save(msg["entry_id"], "collections", msg["collections"])
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_joined",
+        vol.Required("entry_id"): str,
+        vol.Required("other"): str,
+        vol.Required("join"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_joined(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Add a string with its own controller to a house, or take it out again."""
+    houses, entry_id, other_id = hass.data[HOUSES], msg["entry_id"], msg["other"]
+    if (device := _device(hass, connection, msg)) is None:
+        return
+    if (other := _device(hass, connection, {**msg, "entry_id": other_id})) is None:
+        return
+    joined = houses.get(entry_id, "joined", [])
+    if msg["join"] == (other_id in joined):
+        connection.send_result(msg["id"])
+        return
+    problem = None
+    if msg["join"]:
+        if other_id == entry_id or houses.get(other_id, "joined") or houses.joined_to(entry_id):
+            problem = "These lights already have others joined to them"
+        elif houses.joined_to(other_id):
+            problem = "These lights are already joined to others"
+        elif not device.lights or not other.lights:
+            problem = "Set the number of bulbs of both first"
+    if problem:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_ALLOWED, problem)
+        return
+    try:
+        await device.async_stop_all()
+    except HomeAssistantError:
+        pass  # not reachable right now, which doesn't matter for this
+    if msg["join"]:
+        title = hass.config_entries.async_get_entry(other_id).title
+        await houses.async_join(entry_id, device.light_count, other_id, title, other.lights)
+    else:
+        await houses.async_unjoin(entry_id, device.lights, other_id, _count_of(hass))
+    for changed in (entry_id, other_id):
+        await hass.data[CALENDARS][changed].async_refresh()
+        async_dispatcher_send(hass, signal(changed), "state")
+    connection.send_result(msg["id"])
+
+
+def _count_of(hass: HomeAssistant):
+    def count(entry_id: str) -> int:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        return int(entry.options.get(CONF_LIGHTS, entry.data.get(CONF_LIGHTS, 0))) if entry else 0
+
+    return count

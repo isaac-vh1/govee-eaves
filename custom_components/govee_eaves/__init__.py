@@ -8,11 +8,18 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.components.light import ATTR_BRIGHTNESS as LIGHT_BRIGHTNESS
 from homeassistant.components.light import ATTR_RGB_COLOR, EFFECT_OFF
 from homeassistant.const import CONF_HOST, STATE_OFF, STATE_ON, Platform
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, ServiceCall, State
+from homeassistant.core import (
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    ServiceCall,
+    State,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
@@ -92,6 +99,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
     )
     device.entry_id = entry.entry_id
     await device.async_set_own(hass.data[HOUSES].get(entry.entry_id, "effects", []))
+
+    def joined() -> list[tuple[int, GoveeEavesDevice | None]]:
+        found = []
+        for other_id in hass.data[HOUSES].get(entry.entry_id, "joined", []):
+            if other := hass.config_entries.async_get_entry(other_id):
+                running = other.state is ConfigEntryState.LOADED
+                count = int(entry_option(other, CONF_LIGHTS, 0))
+                found.append((count, other.runtime_data if running else None))
+        return found
+
+    device.joined = joined
     await device.async_start()
     entry.runtime_data = device
     # The device exists even without segment entities, so services can target it.
@@ -163,6 +181,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
     hass.data[CALENDARS][entry.entry_id] = calendar
     entry.async_on_unload(calendar.async_stop)
     await calendar.async_start()
+
+    @callback
+    def tell_main() -> None:
+        """Once this is loaded: a house it is joined to may be showing something already."""
+        main = hass.config_entries.async_get_entry(houses.joined_to(entry.entry_id) or "")
+        if main and main.state is ConfigEntryState.LOADED:
+            main.async_create_background_task(
+                hass, main.runtime_data.async_member_ready(), "govee_eaves joined string"
+            )
+
+    hass.loop.call_soon(tell_main)
     return True
 
 
@@ -235,7 +264,16 @@ def set_hidden(hass: HomeAssistant, entity_id: str, hidden: bool) -> None:
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if HOUSES in hass.data:
-        await hass.data[HOUSES].async_remove(entry.entry_id)
+        houses = hass.data[HOUSES]
+        if main := houses.joined_to(entry.entry_id):
+
+            def count_of(entry_id: str) -> int:
+                other = entry if entry_id == entry.entry_id else None
+                other = other or hass.config_entries.async_get_entry(entry_id)
+                return int(entry_option(other, CONF_LIGHTS, 0)) if other else 0
+
+            await houses.async_unjoin(main, count_of(main), entry.entry_id, count_of)
+        await houses.async_remove(entry.entry_id)
     if followed := entry_option(entry, CONF_FOLLOW):
         set_hidden(hass, followed, False)
 

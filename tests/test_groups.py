@@ -255,3 +255,22 @@ async def test_save_a_3d_house(hass: HomeAssistant, controller, hass_ws_client) 
     for wrong in ({"view": "4d"}, {"pieces": [{"type": "string", "right": 999}]}):
         answer = await ask(client, "save_house", entry_id=entry.entry_id, house={**house, **wrong})
         assert not answer["success"]
+
+
+async def test_placed_and_unlit_pieces(hass: HomeAssistant, controller, hass_ws_client) -> None:
+    entry = await setup(hass)
+    client = await hass_ws_client(hass)
+    spot = {"right": 2.5, "up": 6, "back": 0, "heading": 0, "to_left": False}
+    house = {"pieces": [
+        {"id": "a", "type": "peak", "bulbs": 4},
+        {"id": "b", "type": "peak", "bulbs": 9, "dark": True, "length": 120, "at": spot},
+        {"id": "c", "type": "peak", "bulbs": 2, "at": {**spot, "up": 12}},
+    ]}
+    answer = await ask(client, "save_house", entry_id=entry.entry_id, house=house)
+    assert answer["success"], answer
+    (light,) = (await ask(client, "list"))["result"]
+    assert [p["bulbs"] for p in light["house"]["pieces"]] == [4, 0, 2]
+    assert light["house"]["pieces"][1]["at"] == spot
+    # A part without lights can't be controlled, and doesn't change the numbers.
+    parts = parts_of(light["house"], [], 6)
+    assert parts == {"piece:a": ("Peak 1", [1, 2, 3, 4]), "piece:c": ("Peak 2", [5, 6])}

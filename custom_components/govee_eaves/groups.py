@@ -22,11 +22,13 @@ LABELS = {
     "down": "Straight down",
 }
 
+MAX_BULBS = 2000  # of all joined strings together
+
 GROUP_SCHEMA = vol.Schema(
     {
         vol.Required("id"): vol.All(str, vol.Length(min=1, max=64)),
         vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=60)),
-        vol.Optional("bulbs", default=list): [vol.All(int, vol.Range(min=1, max=255))],
+        vol.Optional("bulbs", default=list): [vol.All(int, vol.Range(min=1, max=MAX_BULBS))],
         vol.Optional("parts", default=list): vol.All([str], vol.Length(max=100)),
     }
 )
