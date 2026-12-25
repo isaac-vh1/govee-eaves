@@ -41,6 +41,7 @@ class GoveeEavesDevice:
     ) -> None:
         self.hass = hass
         self.entry_id = ""
+        self.platforms: list[str] = []  # that were set up for it
         self.host = host
         self.segment_count = segments
         self.lights = lights  # on this controller

@@ -91,3 +91,15 @@ async def test_live_view(hass: HomeAssistant, controller, hass_ws_client) -> Non
     await until(lambda e: e["bulbs"] == ["000000"] * 6)
     hass.config_entries.async_update_entry(entry, options={**entry.options, "lights": 3})
     await until(lambda e: len(e["bulbs"]) == 3)
+
+
+async def test_live_view_from_before_a_restart(
+    hass: HomeAssistant, controller, hass_ws_client
+) -> None:
+    entry = await setup(hass)
+    client = await hass_ws_client(hass)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert (await ask(client, "subscribe", entry_id=entry.entry_id))["success"]
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    async with asyncio.timeout(3):
+        assert len((await client.receive_json())["event"]["bulbs"]) == 6

@@ -76,6 +76,13 @@ from .schedule import Calendar
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.LIGHT]
+
+
+def _platforms(hass: HomeAssistant, entry: ConfigEntry) -> list[Platform]:
+    """The calendar is only there when it is turned on, since it adds a page to the sidebar."""
+    shown = hass.data[HOUSES].links(entry.entry_id)["show"]
+    return [*PLATFORMS, Platform.CALENDAR] if shown else PLATFORMS
+
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 type GoveeEavesConfigEntry = ConfigEntry[GoveeEavesDevice]
@@ -138,7 +145,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
             await hass.config_entries.async_reload(entry.entry_id)
 
     entry.async_on_unload(entry.add_update_listener(reload_if_changed))
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    device.platforms = _platforms(hass, entry)
+    if Platform.CALENDAR not in device.platforms:
+        registry = er.async_get(hass)
+        unique_id = f"{entry.entry_id}_schedule"
+        if old := registry.async_get_entity_id(Platform.CALENDAR, DOMAIN, unique_id):
+            registry.async_remove(old)
+    await hass.config_entries.async_forward_entry_setups(entry, device.platforms)
 
     async def check(_now: datetime | None = None) -> None:
         nonlocal scenes_outdated
@@ -294,7 +307,7 @@ def _remove_stale_segments(hass: HomeAssistant, entry: ConfigEntry, count: int) 
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -> bool:
-    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, entry.runtime_data.platforms)
     if unloaded:
         await entry.runtime_data.async_stop()
     return unloaded

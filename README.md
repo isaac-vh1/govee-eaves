@@ -98,6 +98,15 @@ Where rules overlap, the higher one in the list wins. Drag a rule by its dots to
 
 The lights change only when the calendar does. A color or scene picked by hand, or set by an automation, stays until the calendar's next change. At the end of a rule's hours the lights go off. Administrators can change the calendar; everyone can see it.
 
+### Home Assistant's calendars
+
+Two switches in Settings, both off at first and each usable without the other:
+
+- **Show the light schedule in Home Assistant's Calendar** adds a calendar with what your rules come down to. Automations can use it too. You still change the schedule on the Eave lights page.
+- **Let calendar events control the lights** lets a rule follow events in any calendar in Home Assistant, such as Google Calendar or a local one. In a rule, choose *A calendar event*, pick the calendar and type words from the title, such as *Seahawks*. The look then shows during the event, starting earlier or ending later if you like, or at set hours on the days of the event. All-day events use the hours you set.
+
+These rules have a priority like any other rule. Events up to about three months ahead are read, a few moments after a calendar changes and at least every 15 minutes. If a calendar can't be reached, the last known events stay in use. Only the times of matching events are stored, not their titles.
+
 **Dashboard card:** edit a dashboard, choose *Add card* and pick *Eave lights*. It shows your house, on/off, brightness and your favorites and effect groups as quick actions. With more than one set of lights, choose one with `entity`:
 ```yaml
 type: custom:govee-eaves-card

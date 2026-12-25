@@ -1716,6 +1716,7 @@ class EavesPanel extends EavesBase {
         el("p", { class: "muted" }, "This replaces the pieces below. Bulbs are shared out, then you can adjust them. Groups and calendar rules lose pieces that the new shape doesn't have."),
         this.templates = el("div", { class: "chips" })),
       this.joinedBox(),
+      this.linksBox(),
       el("details", { class: "box", open: this.listOpen ?? false, ontoggle: (ev) => { this.listOpen = ev.target.open; } },
         el("summary", {}, "All pieces, in order from bulb 1"),
         el("p", { class: "muted under-chips" }, "Exact numbers for every piece. Drag one by its dots to change the order the string runs in."),
@@ -1732,6 +1733,39 @@ class EavesPanel extends EavesBase {
   }
 
   get solid() { return this.draft.view === "3d"; }
+
+  /** What is shared with Home Assistant's own calendars. */
+  linksBox() {
+    const { light } = this;
+    if (light.joined_to) return ""; // the calendar of the whole house decides
+    const toggle = (key, label, text) => el("div", { class: "part" },
+      el("label", { class: "row check" }, el("input", {
+        type: "checkbox", checked: light.links[key],
+        onchange: async ({ target: box }) => {
+          const links = { ...light.links, [key]: box.checked };
+          box.disabled = true;
+          try {
+            await this.ask("save_links", { entry_id: light.entry_id, ...links });
+            light.links = links;
+            this.plan = null;
+          } catch (err) {
+            box.checked = light.links[key];
+            this.say(err.message);
+          }
+          box.disabled = false;
+        },
+      }), el("strong", { class: "grow" }, label)), el("p", { class: "muted last" }, text));
+    return el("section", {}, el("h2", {}, "Home Assistant's calendars"),
+      toggle("show", "Show the light schedule in Home Assistant's Calendar", "Adds a calendar with what your rules come down to. You still change it here."),
+      toggle("events", "Let calendar events control the lights", "Then a rule can follow events, such as every event with “Seahawks” in its title. Turned off, those rules are kept but do nothing."));
+  }
+
+  /** Home Assistant's calendars that a rule can follow: [entity, name]. */
+  get calendars() {
+    const { states, entities } = this._hass;
+    return Object.keys(states).filter((id) => id.startsWith("calendar.") && entities?.[id]?.platform !== "govee_eaves")
+      .map((id) => [id, states[id].attributes.friendly_name ?? id]).sort((a, b) => a[1].localeCompare(b[1]));
+  }
 
   /** Other controllers whose string is on the same house. */
   joinedBox() {
@@ -2416,7 +2450,16 @@ class EavesPanel extends EavesBase {
   /** "Every day · Dec 1 – Jan 6 · sunset to 11:00 PM" */
   when(rule) {
     const parts = [];
-    if (!rule.date) {
+    if (rule.event) {
+      const { calendar, text, when, before, after } = rule.event;
+      if (!this.light.links.events) parts.push("Not used: calendar events are turned off in Settings");
+      parts.push(`${text ? `Events with “${text}”` : "Any event"} in ${this.calendars.find(([id]) => id === calendar)?.[1] ?? calendar}`);
+      if (when === "event") {
+        const extra = [before ? `from ${before} min before` : null, after ? `until ${after} min after` : null].filter(Boolean);
+        parts.push(["while it lasts", ...extra].join(", "));
+        return parts.join(" · ");
+      }
+    } else if (!rule.date) {
       const days = [...rule.days].sort().join("");
       parts.push({ "0123456": "Every day", "01234": "Weekdays", "56": "Weekends" }[days]
         ?? rule.days.map((d) => DAYS[d].slice(0, 3)).join(", "));
@@ -2772,7 +2815,7 @@ class EavesPanel extends EavesBase {
     const isNew = !given?.id;
     const rule = structuredClone({
       id: newId(), name: "", enabled: true, date: null, days: [0, 1, 2, 3, 4, 5, 6], season: null,
-      hours: given ? null : this.evening(),
+      hours: given ? null : this.evening(), event: null,
       ...given,
       look: { type: "color", rgb: [255, 170, 80], effect: "", brightness: 100, ...given?.look },
     });
@@ -2811,6 +2854,50 @@ class EavesPanel extends EavesBase {
     let seasonal = Boolean(rule.season);
     seasonBox.hidden = !seasonal;
 
+    // Following a calendar, instead of days and season.
+    const { calendars } = this;
+    const event = { calendar: calendars[0]?.[0] ?? "", text: "", when: "event", before: 0, after: 0, ...rule.event };
+    if (event.calendar && !calendars.some(([id]) => id === event.calendar)) calendars.push([event.calendar, event.calendar]);
+    let follows = Boolean(rule.event);
+    const minutes = (key, label) => el("label", { class: "field" }, el("input", {
+      type: "number", min: 0, max: 720, value: event[key], "aria-label": label,
+      onchange: (ev) => { event[key] = Math.max(0, Math.min(720, Math.round(Number(ev.target.value)) || 0)); ev.target.value = event[key]; },
+    }), label);
+    const around = el("div", { class: "row part" }, minutes("before", "min before"), minutes("after", "min after"));
+    const allDay = el("p", { class: "muted under-chips" }, "Events that last all day have no times, so these hours are used for them:");
+    const eventBox = el("div", {},
+      el("div", { class: "row part" }, el("select", { "aria-label": "Calendar", onchange: (ev) => { event.calendar = calendars[ev.target.selectedIndex][0]; } },
+        ...calendars.map(([id, label]) => el("option", { selected: id === event.calendar }, label)))),
+      el("div", { class: "part" }, el("input", {
+        type: "text", maxLength: 100, value: event.text, "aria-label": "Words in the title", placeholder: "Words in the title, for example: Seahawks",
+        oninput: (ev) => { event.text = ev.target.value.trim(); },
+      })),
+      el("p", { class: "muted under-chips" }, "Capitals don't matter. Leave it empty for every event in this calendar."));
+    const dayPart = el("div", {}, dayBox, el("div", { class: "part" },
+      choice("Time of year", [["all", "All year"], ["season", "Part of the year"]], seasonal ? "season" : "all", (id) => { seasonal = id === "season"; seasonBox.hidden = !seasonal; }),
+      seasonBox));
+    const hourPart = el("div");
+    const showHours = () => {
+      const mode = follows && event.when === "event" ? "event" : ownHours ? "own" : "any";
+      around.hidden = allDay.hidden = mode !== "event";
+      hourBox.hidden = mode === "any";
+      hourPart.replaceChildren(choice("Hours", [
+        ...(follows ? [["event", "During the event"]] : []),
+        ["own", "Set hours"], ["any", "Whenever the lights are scheduled on"],
+      ], mode, (id) => {
+        event.when = id === "event" ? "event" : "day";
+        if (id !== "event") ownHours = id === "own";
+        showHours();
+      }), around, allDay, hourBox);
+    };
+    const showDays = () => {
+      dayPart.hidden = follows;
+      eventBox.hidden = !follows;
+      showHours();
+    };
+    const canFollow = follows || (this.light.links.events && calendars.length);
+    showDays();
+
     const close = () => dialog.close();
     const save = el("button", { class: "main" }, "Save");
     const store = async (rules) => {
@@ -2822,13 +2909,16 @@ class EavesPanel extends EavesBase {
     const form = el("form", {
       onsubmit: (ev) => {
         ev.preventDefault();
-        if (!rule.days.length) return fail("Pick at least one day of the week.");
+        if (!rule.days.length && !follows) return fail("Pick at least one day of the week.");
         if (look.type === "effect" && !look.effect) return fail("There are no effects to pick yet.");
         const { colors, ...clean } = rule;
         Object.assign(clean, {
           name: name.value.trim() || this.lookTitle(look).slice(0, 60),
-          hours: ownHours ? hours : null, season: seasonal ? season : null,
+          hours: ownHours || (follows && event.when === "event") ? hours : null,
+          season: seasonal && !follows ? season : null,
+          event: follows ? event : null,
         });
+        if (follows) clean.days = [0, 1, 2, 3, 4, 5, 6];
         // New ones go first, so they show up right away.
         return store(isNew ? [clean, ...this.plan.rules] : this.plan.rules.map((r) => (r.id === clean.id ? clean : r)));
       },
@@ -2838,13 +2928,10 @@ class EavesPanel extends EavesBase {
     el("h3", {}, "What to show"),
     choice("What to show", [["color", "One color"], ["effect", "Animation or scene"], ["off", "Off"]], look.type, (id) => { look.type = id; picker.show(); }),
     picker.fields,
-    el("h3", {}, "Days"), dayBox,
-    el("div", { class: "part" },
-      choice("Time of year", [["all", "All year"], ["season", "Part of the year"]], seasonal ? "season" : "all", (id) => { seasonal = id === "season"; seasonBox.hidden = !seasonal; }),
-      seasonBox),
-    el("h3", {}, "Hours"),
-    choice("Hours", [["own", "Set hours"], ["any", "Whenever the lights are scheduled on"]], ownHours ? "own" : "any", (id) => { ownHours = id === "own"; hourBox.hidden = !ownHours; }),
-    hourBox,
+    el("h3", {}, "When"),
+    canFollow ? choice("When", [["days", "Certain days"], ["event", "A calendar event"]], follows ? "event" : "days", (id) => { follows = id === "event"; showDays(); }) : null,
+    canFollow ? el("div", { class: "part" }, dayPart, eventBox) : dayPart,
+    el("h3", {}, "Hours"), hourPart,
     el("h3", {}, "Name"), name, problem,
     el("div", { class: "row actions" },
       isNew ? null : el("button", { type: "button", onclick: () => store(this.plan.rules.filter((r) => r.id !== rule.id)) }, "Delete"),

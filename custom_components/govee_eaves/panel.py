@@ -78,6 +78,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         ws_delete_effect,
         ws_save_collections,
         ws_save_joined,
+        ws_save_links,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -168,6 +169,7 @@ def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
                 "groups": houses.get(entry.entry_id, "groups", []),
                 "own": list(device.own.values()),
                 "collections": houses.get(entry.entry_id, "collections", []),
+                "links": houses.links(entry.entry_id),
                 "own_lights": device.lights,
                 "joined": houses.get(entry.entry_id, "joined", []),
                 "joined_to": houses.joined_to(entry.entry_id),
@@ -182,8 +184,12 @@ def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
 @callback
 def ws_subscribe(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     """Send what every bulb shows, now and on every change or animation step."""
-    if _device(hass, connection, msg) is None:
+    entry = hass.config_entries.async_get_entry(msg["entry_id"])
+    if entry is None or entry.domain != DOMAIN:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "These lights are gone")
         return
+    # Open pages reconnect while Home Assistant is still starting. Then it begins once the
+    # lights are set up.
 
     @callback
     def send(_kind: str = "state") -> None:
@@ -389,6 +395,14 @@ def ws_calendar(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
 async def ws_save_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     if _device(hass, connection, msg) is None:
         return
+    registry = er.async_get(hass)
+    for rule in msg["rules"]:
+        entity = rule["event"] and registry.async_get(rule["event"]["calendar"])
+        if entity and entity.platform == DOMAIN:  # it would follow itself
+            connection.send_error(
+                msg["id"], websocket_api.ERR_NOT_ALLOWED, "Pick a calendar other than the light schedule"
+            )
+            return
     await hass.data[CALENDARS][msg["entry_id"]].async_save(msg["rules"])
     connection.send_result(msg["id"])
 
@@ -580,3 +594,27 @@ def _count_of(hass: HomeAssistant):
         return int(entry.options.get(CONF_LIGHTS, entry.data.get(CONF_LIGHTS, 0))) if entry else 0
 
     return count
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_links",
+        vol.Required("entry_id"): str,
+        vol.Required("show"): bool,
+        vol.Required("events"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_links(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Whether Home Assistant's Calendar shows the schedule, and whether events there count."""
+    if _device(hass, connection, msg) is None:
+        return
+    houses, entry_id = hass.data[HOUSES], msg["entry_id"]
+    before = houses.links(entry_id)
+    await houses.async_save(entry_id, "links", {"show": msg["show"], "events": msg["events"]})
+    if before["events"] != msg["events"]:
+        await hass.data[CALENDARS][entry_id].async_links_changed()
+    if before["show"] != msg["show"]:
+        await hass.config_entries.async_reload(entry_id)  # adds or removes the calendar
+    connection.send_result(msg["id"])

@@ -74,6 +74,11 @@
       "segment": {
         "name": "Segment {number}"
       }
+    },
+    "calendar": {
+      "schedule": {
+        "name": "Light schedule"
+      }
     }
   },
   "services": {

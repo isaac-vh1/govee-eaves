@@ -157,6 +157,10 @@ class Houses:
     def get(self, entry_id: str, key: str, default: Any = None) -> Any:
         return self._data.get(entry_id, {}).get(key, default)
 
+    def links(self, entry_id: str) -> dict[str, bool]:
+        """What is shared with Home Assistant's own calendars."""
+        return {"show": False, "events": False, **self.get(entry_id, "links", {})}
+
     def favorites(self, entry_id: str) -> list[str]:
         return self._data.get(entry_id, {}).get("favorites", [])
 
