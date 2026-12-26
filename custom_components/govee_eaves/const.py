@@ -13,6 +13,14 @@ CONF_REPEAT = "repeat"
 CONF_GOVEE_ID = "govee_id"  # the controller's own ID, which survives an IP change
 CONF_FOLLOW = "follow_entity"
 CONF_HIDE_FOLLOWED = "hide_followed"
+CONF_BULB_MODE = "bulb_mode"  # how bulb-by-bulb pictures are sent; see BULB_MODES
+
+# Two ways to color single bulbs. Permanent Outdoor Lights 2 take a stream of frames
+# ("razer"). On the first generation a streamed frame changed nothing in the one report there
+# is, but a picture sent the way the Govee app's sketch tool does it worked.
+BULB_MODE_STREAM = "stream"
+BULB_MODE_SKETCH = "sketch"
+BULB_MODES = (BULB_MODE_STREAM, BULB_MODE_SKETCH)
 
 MATTER_DOMAIN = "matter"
 BUILTIN_DOMAIN = "govee_light_local"  # Home Assistant's own "Govee lights local"
@@ -29,16 +37,43 @@ FOLLOW_SETTLE_MATTER = 5.0  # Matter lights report changes right away
 # earlier color after about a minute.
 STREAM_KEEPALIVE = 2.0
 STREAM_EXPIRES = 90.0  # by then the lights have surely left a picture that isn't resent
+# A sketch is several frames, and nobody has timed how fast a controller takes them, so
+# animations on sketch lights step at most this often.
+SKETCH_MIN_INTERVAL = 0.25
 
-# Model -> suggested (segments, lights). The H705E (100 ft) is confirmed on a real set:
-# 72 bulbs in 18 segments of 4. The others assume the same 4 bulbs per segment.
+# Model -> suggested (segments, lights) and the bulb mode to start with. The H705E (100 ft) is
+# confirmed on a real set: 72 bulbs in 18 segments of 4. The others assume the same 4 bulbs
+# per segment, which a report on a real H705C and H705A (first generation) also found.
 MODELS: dict[str, dict] = {
     "H705D": {"label": "Permanent Outdoor Lights 2, 50 ft", "segments": 9, "lights": 36},
     "H705E": {"label": "Permanent Outdoor Lights 2, 100 ft", "segments": 18, "lights": 72},
     "H705F": {"label": "Permanent Outdoor Lights 2 / Elite, 150 ft", "segments": 27, "lights": 108},
+    "H705B": {
+        "label": "Permanent Outdoor Lights (1st gen), 50 ft",
+        "segments": 9,
+        "lights": 36,
+        "bulb_mode": BULB_MODE_SKETCH,
+    },
+    "H705A": {
+        "label": "Permanent Outdoor Lights (1st gen), 100 ft",
+        "segments": 18,
+        "lights": 72,
+        "bulb_mode": BULB_MODE_SKETCH,
+    },
+    "H705C": {
+        "label": "Permanent Outdoor Lights (1st gen), 150 ft",
+        "segments": 27,
+        "lights": 108,
+        "bulb_mode": BULB_MODE_SKETCH,
+    },
     "OTHER": {"label": "Other Govee model with LAN control", "segments": 15, "lights": 0},
 }
 DEFAULT_MODEL = "H705F"
+
+
+def default_bulb_mode(model: str | None) -> str:
+    """The bulb mode a model starts with: streaming, unless the model is known to need sketches."""
+    return MODELS.get(model or "", {}).get("bulb_mode", BULB_MODE_STREAM)
 
 SERVICE_SET_SEGMENTS = "set_segments"
 SERVICE_SET_PATTERN = "set_pattern"

@@ -19,7 +19,7 @@
         },
         "data_description": {
           "host": "The controller's address, e.g. 192.168.1.50. The Govee app shows it under the device's settings, or check your router's device list.",
-          "model": "Look for the model number on the box or the control box. The Elite from Costco is the H705F."
+          "model": "Look for the model number on the box or the control box. The Elite from Costco is the H705F. First-generation kits are the H705A, H705B and H705C."
         }
       },
       "counts": {
@@ -30,14 +30,16 @@
           "lights": "Lights (bulbs)",
           "segment_entities": "Also create a light for each segment",
           "follow_entity": "Light to follow",
-          "hide_followed": "Hide the followed light"
+          "hide_followed": "Hide the followed light",
+          "bulb_mode": "How single bulbs are colored"
         },
         "data_description": {
           "segments": "How many groups the controller colors separately, like the segment picker in the Govee app.",
           "lights": "Number of bulbs on this controller, for the bulb-by-bulb actions. 0 turns them off.",
           "follow_entity": "The same lights added through Matter (updates right away) or Govee lights local (updates about every 30 seconds). Following keeps on/off, brightness and color right when something else changes the lights.",
           "hide_followed": "So only one light shows for this run. It keeps working in the background.",
-          "segment_entities": "Off shows one light for the whole run. The segment actions work either way."
+          "segment_entities": "Off shows one light for the whole run. The segment actions work either way.",
+          "bulb_mode": "Stream suits Permanent Outdoor Lights 2. Sketch is for the first-generation lights (H705A, H705B, H705C), which may ignore a stream. If Identify lights shows nothing, try the other one."
         }
       }
     },
@@ -58,13 +60,15 @@
           "segment_entities": "Also create a light for each segment",
           "repeat": "Send each command this many times",
           "follow_entity": "Light to follow",
-          "hide_followed": "Hide the followed light"
+          "hide_followed": "Hide the followed light",
+          "bulb_mode": "How single bulbs are colored"
         },
         "data_description": {
           "repeat": "Govee controllers miss some network packets. Raise this if segments sometimes don't change; lower it if changes feel slow.",
           "follow_entity": "The same lights added through Matter (updates right away) or Govee lights local (updates about every 30 seconds). Following keeps on/off, brightness and color right when something else changes the lights.",
           "hide_followed": "So only one light shows for this run. It keeps working in the background.",
-          "segment_entities": "Off shows one light for the whole run. The segment actions work either way."
+          "segment_entities": "Off shows one light for the whole run. The segment actions work either way.",
+          "bulb_mode": "Stream suits Permanent Outdoor Lights 2. Sketch is for the first-generation lights (H705A, H705B, H705C), which may ignore a stream. If Identify lights shows nothing, try the other one."
         }
       }
     }
@@ -288,6 +292,12 @@
         "twinkle": "Twinkle",
         "color_wipe": "Color wipe",
         "candy_cane": "Candy cane scroll"
+      }
+    },
+    "bulb_mode": {
+      "options": {
+        "stream": "Stream (Permanent Outdoor Lights 2)",
+        "sketch": "Sketch (first generation)"
       }
     }
   }

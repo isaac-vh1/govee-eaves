@@ -9,6 +9,10 @@ Everything here goes to the light's controller as JSON over UDP port 4003:
   the H705E (Permanent Outdoor Lights 2, 100 ft) by the govee-local-api project.
 * ``razer``: undocumented "DreamView" streaming mode, one color per light. Confirmed working
   bulb by bulb on a real H705E (72 bulbs).
+* Sketches: a still picture, one color per light, uploaded through ``ptReal`` the way the Govee
+  app's sketch tool does it. Used for the first-generation Permanent Outdoor Lights
+  (H705A/B/C), where a report found that streaming changed nothing but sketches worked
+  (github.com/gdeboos/ha-liday-show issue 583, on a real H705C and H705A).
 """
 
 from __future__ import annotations
@@ -27,6 +31,11 @@ MAX_STREAM_LIGHTS = 255  # the razer frame stores the light count in one byte
 
 RAZER_ON = bytes.fromhex("bb0001b1010a")
 RAZER_OFF = bytes.fromhex("bb0001b1000b")
+
+SKETCH_KIND = 0x03  # the multi-frame upload kind of a sketch (scene parameters are 0x02)
+SKETCH_END = bytes.fromhex("33050a8403")  # sent after the upload; shows the sketch
+MAX_SKETCH_LIGHTS = 256  # light numbers are one byte, counted from 0
+MAX_UPLOAD_FRAMES = 255  # the frame count is one byte
 
 
 def clamp_rgb(rgb: Sequence[int]) -> RGB:
@@ -89,6 +98,55 @@ def scene_frames(code: int, param: bytes = b"") -> list[bytes]:
             frames.append(ble_frame(bytes([0xA3, index]) + data[i * size : (i + 1) * size]))
     frames.append(ble_frame(bytes([0x33, 0x05, 0x04]) + code.to_bytes(2, "little")))
     return frames
+
+
+def upload_frames(kind: int, data: bytes) -> list[bytes]:
+    """Cut data into Govee's multi-frame ``a3`` upload.
+
+    The first frame is ``a3 00 01 <frame count> <kind>`` and the first 14 bytes; the next
+    ones are ``a3 <number>`` and 17 bytes each. The last is numbered ``ff``. This is the
+    same layout as a scene's parameters in ``scene_frames``.
+    """
+    first, rest = FRAME_BODY_SIZE - 5, FRAME_BODY_SIZE - 2
+    pieces = [data[:first]]
+    pieces += [data[i : i + rest] for i in range(first, len(data), rest)]
+    count = len(pieces)
+    if count > MAX_UPLOAD_FRAMES:
+        raise ValueError(f"an upload holds at most {MAX_UPLOAD_FRAMES} frames, got {count}")
+    frames = [ble_frame(bytes([0xA3, 0x00, 0x01, count, kind]) + pieces[0])]
+    for i, piece in enumerate(pieces[1:], start=1):
+        frames.append(ble_frame(bytes([0xA3, 0xFF if i == count - 1 else i]) + piece))
+    if count == 1:  # a single frame is also the last one
+        frames[0] = ble_frame(bytes([0xA3, 0xFF, 0x01, count, kind]) + pieces[0])
+    return frames
+
+
+def sketch_data(colors: Sequence[Sequence[int]], brightness: int = 100) -> bytes:
+    """A sketch: ``09 00 <brightness 0-100> <background R G B> <group count>``, then per
+    color ``<light count> <R G B> <light numbers from 0>``. Lights in no group show the
+    background, so the most common color becomes the background and is left out."""
+    count = len(colors)
+    if not 1 <= count <= MAX_SKETCH_LIGHTS:
+        raise ValueError(f"a sketch holds 1 to {MAX_SKETCH_LIGHTS} lights, got {count}")
+    groups: dict[RGB, list[int]] = {}
+    for light, rgb in enumerate(colors):
+        groups.setdefault(clamp_rgb(rgb), []).append(light)
+    background = max(groups, key=lambda color: len(groups[color]))
+    del groups[background]
+    data = bytearray([0x09, 0x00, max(0, min(100, int(brightness))), *background, len(groups)])
+    # The background has the most lights, so no other color has more than half of 256: the
+    # one-byte group and light counts always fit.
+    for rgb, lights in groups.items():
+        data += bytes([len(lights), *rgb, *lights])
+    return bytes(data)
+
+
+def sketch_frames(colors: Sequence[Sequence[int]], brightness: int = 100) -> list[bytes]:
+    """All the frames that show one still picture, one color per light, on sketch lights."""
+    return [
+        *upload_frames(SKETCH_KIND, sketch_data(colors, brightness)),
+        ble_frame(SKETCH_END),
+    ]
 
 
 def group_by_color(colors: Mapping[int, Sequence[int]]) -> dict[RGB, list[int]]:

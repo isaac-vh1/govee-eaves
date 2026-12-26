@@ -104,3 +104,79 @@ def test_messages_are_govee_json():
     assert json.loads(protocol.turn_message(True)) == {"msg": {"cmd": "turn", "data": {"value": 1}}}
     razer = json.loads(protocol.razer_message(protocol.RAZER_ON))
     assert base64.b64decode(razer["msg"]["data"]["pt"]) == protocol.RAZER_ON
+
+
+# --- sketches (first-generation Permanent Outdoor Lights) ----------------------------------
+
+# Sent by the Govee app's sketch tool to a real H705C with 84 bulbs: the first five red, the
+# rest blue, at full brightness (github.com/gdeboos/ha-liday-show issue 583).
+SKETCH_CAPTURE = [
+    "a3000102030900640000ff0105ff0000000102c9",
+    "a3ff03040000000000000000000000000000005b",
+    "33050a840300000000000000000000000000" "00bb",
+]
+
+
+def test_sketch_matches_capture():
+    colors = [(255, 0, 0)] * 5 + [(0, 0, 255)] * 79
+    assert [f.hex() for f in protocol.sketch_frames(colors, 100)] == SKETCH_CAPTURE
+
+
+def test_sketch_puts_the_most_common_color_in_the_background():
+    data = protocol.sketch_data([(1, 1, 1), (9, 9, 9), (9, 9, 9), (2, 2, 2)], 40)
+    assert data == bytes(
+        [0x09, 0x00, 40, 9, 9, 9, 2, 1, 1, 1, 1, 0, 1, 2, 2, 2, 3]
+    )
+
+
+def test_sketch_of_one_color_has_no_groups():
+    assert protocol.sketch_data([(5, 6, 7)] * 3) == bytes([0x09, 0x00, 100, 5, 6, 7, 0])
+
+
+def test_sketch_brightness_is_clamped():
+    assert protocol.sketch_data([(1, 2, 3)], 300)[2] == 100
+    assert protocol.sketch_data([(1, 2, 3)], -5)[2] == 0
+
+
+def test_short_upload_is_one_last_frame():
+    frames = protocol.upload_frames(protocol.SKETCH_KIND, bytes(range(1, 8)))
+    assert [f.hex() for f in frames] == [
+        protocol.ble_frame(bytes([0xA3, 0xFF, 0x01, 0x01, 0x03, *range(1, 8)])).hex()
+    ]
+
+
+def test_long_upload_numbers_its_frames():
+    data = bytes(range(1, 14 + 17 * 3 + 6))
+    frames = protocol.upload_frames(protocol.SKETCH_KIND, data)
+    assert [f[:2].hex() for f in frames] == ["a300", "a301", "a302", "a303", "a3ff"]
+    assert frames[0][2:5] == bytes([0x01, 5, 0x03])
+    joined = frames[0][5:19] + b"".join(f[2:19] for f in frames[1:])
+    assert joined.rstrip(b"\0") == data
+    assert all(len(f) == 20 and protocol.xor_checksum(f) == 0 for f in frames)
+
+
+@pytest.mark.parametrize("count", [1, 72, 108, 256])
+def test_sketch_of_every_bulb_a_different_color(count):
+    colors = [(i % 256, (i * 7) % 256, (i * 13) % 256) for i in range(count)]
+    frames = protocol.sketch_frames(colors)
+    assert frames[-1] == protocol.ble_frame(protocol.SKETCH_END)
+    assert all(len(f) == 20 and protocol.xor_checksum(f) == 0 for f in frames)
+    # Put the upload back together and read it as a sketch again.
+    upload = frames[:-1]
+    data = upload[0][5:19] + b"".join(f[2:19] for f in upload[1:])
+    background, groups = data[3:6], data[6]
+    shown = {}
+    pos = 7
+    for _ in range(groups):
+        n, rgb = data[pos], tuple(data[pos + 1 : pos + 4])
+        for light in data[pos + 4 : pos + 4 + n]:
+            shown[light] = rgb
+        pos += 4 + n
+    assert [shown.get(i, tuple(background)) for i in range(count)] == colors
+
+
+def test_sketch_limits():
+    with pytest.raises(ValueError):
+        protocol.sketch_data([])
+    with pytest.raises(ValueError):
+        protocol.sketch_data([(0, 0, 0)] * 257)

@@ -17,7 +17,16 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from . import effects, mix, protocol
 from .own import Effect
-from .const import COALESCE_DELAY, FOLLOW_SETTLE, SEND_GAP, STREAM_EXPIRES, STREAM_KEEPALIVE
+from .const import (
+    BULB_MODE_SKETCH,
+    BULB_MODE_STREAM,
+    COALESCE_DELAY,
+    FOLLOW_SETTLE,
+    SEND_GAP,
+    SKETCH_MIN_INTERVAL,
+    STREAM_EXPIRES,
+    STREAM_KEEPALIVE,
+)
 from .scenes import Scene
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,8 +47,12 @@ class GoveeEavesDevice:
         segments: int,
         lights: int,
         repeat: int,
+        bulb_mode: str = BULB_MODE_STREAM,
     ) -> None:
         self.hass = hass
+        # How bulb-by-bulb pictures go out: streamed frames, or sketches on lights that
+        # don't take a stream (first-generation Permanent Outdoor Lights).
+        self.bulb_mode = bulb_mode
         self.entry_id = ""
         self.platforms: list[str] = []  # that were set up for it
         self.host = host
@@ -125,8 +138,22 @@ class GoveeEavesDevice:
     @callback
     def _let_go(self) -> None:
         """Nobody sends frames any more, so the lights will leave streaming mode."""
+        if self.sketching:
+            return  # a sketch stays until something else is shown
         if self.streaming and not self._keepalive and not self._effect_task and not self._expiry:
             self._expiry = self.hass.loop.call_later(STREAM_EXPIRES, self._stream_expired)
+
+    @property
+    def sketching(self) -> bool:
+        """Whether bulb-by-bulb pictures go out as sketches instead of a stream."""
+        return self.bulb_mode == BULB_MODE_SKETCH
+
+    def _picture_message(self, colors: Sequence[Sequence[int]]) -> bytes:
+        """One bulb-by-bulb picture, the way these lights take it."""
+        if self.sketching:
+            percent = round(self.brightness / 255 * 100)
+            return protocol.pt_real_message(protocol.sketch_frames(colors, percent))
+        return protocol.razer_message(protocol.razer_frame(colors))
 
     # --- lifecycle ---------------------------------------------------------------------
 
@@ -223,7 +250,7 @@ class GoveeEavesDevice:
         self._drop_pending()
         before = self.layers or self._layers_before_off
         if self.streaming:
-            await self.async_stream_stop()
+            await self.async_stream_stop(restore=False)
         self._set_layers([])
         self._layers_before_off = before
         self._mark_power(False)
@@ -352,7 +379,7 @@ class GoveeEavesDevice:
     async def async_stop_showing(self) -> None:
         """Stop streaming, and go back to the mix that was showing before it, if any."""
         before = self._layers_before_stream
-        await self.async_stream_stop()
+        await self.async_stream_stop(restore=not before)
         if before:
             await self.async_show_layers(before)
 
@@ -362,7 +389,7 @@ class GoveeEavesDevice:
             raise HomeAssistantError(f"These lights have no effect called {name!r}")
         self._drop_pending()
         if self.streaming:
-            await self.async_stream_stop()
+            await self.async_stream_stop(restore=False)
         self._set_layers([])
         self._mark_power(True)
         self.scene = name
@@ -411,7 +438,7 @@ class GoveeEavesDevice:
         if not on and self.power and self.streaming:
             # Switched off elsewhere: stop animating, without switching anything back on.
             before = self.layers
-            await self.async_stream_stop()
+            await self.async_stream_stop(restore=False)
             self._layers_before_off = before
         if on != self.power:
             self._mark_power(on)
@@ -448,7 +475,7 @@ class GoveeEavesDevice:
         ``wait=True`` sends right away and returns once it is sent (for services)."""
         self.check_segments(list(colors))
         if self.streaming:
-            await self.async_stream_stop()
+            await self.async_stream_stop(restore=False)
         self.scene = None
         self._set_layers([])
         if turn_on:
@@ -498,7 +525,7 @@ class GoveeEavesDevice:
                 "Set the number of lights in the integration's options before streaming"
             )
         most = max(self.lights, *(n for n, _ in joined)) if (joined := self.joined()) else lights
-        if most > protocol.MAX_STREAM_LIGHTS:
+        if most > protocol.MAX_STREAM_LIGHTS:  # also under a sketch's limit of 256
             raise HomeAssistantError(
                 f"Streaming handles at most {protocol.MAX_STREAM_LIGHTS} lights per controller"
             )
@@ -508,6 +535,11 @@ class GoveeEavesDevice:
         """Show one color per light. ``hold`` resends the frame every few seconds, since the
         controller may drop back to its normal mode when frames stop coming."""
         colors, shares = self._split(colors)
+        if self.sketching:
+            await self._async_sketch(colors)
+            for member, share in shares:
+                await member.async_stream(share, hold=hold)
+            return
         frame = protocol.razer_frame(colors)
         self._cancel_keepalive()
         await self._async_cancel_effect()
@@ -540,6 +572,26 @@ class GoveeEavesDevice:
             self._expiry = self.hass.loop.call_later(STREAM_EXPIRES, self._stream_expired)
         for member, share in shares:
             await member.async_stream(share, hold=hold)
+
+    async def _async_sketch(self, colors: Sequence[Sequence[int]]) -> None:
+        """Show a still picture as a sketch. The lights keep it without being sent it again,
+        so there is no keep-alive and no expiry."""
+        message = self._picture_message(colors)  # raise bad input before anything changes
+        self._cancel_keepalive()
+        await self._async_cancel_effect()
+        before = self.layers or self._layers_before_stream
+        self._set_layers([])
+        self._layers_before_stream = before
+        self._mark_power(True)
+        if not self.streaming:
+            self._before_stream = (dict(self.segment_colors), self.scene)
+        self.streaming = True
+        self.scene = None
+        self._show_frame(colors)
+        await self._send([protocol.turn_message(True), message])
+        for seg in self.segment_colors:
+            self.segment_colors[seg] = None  # segments no longer describe what's showing
+        self._notify()
 
     @callback
     def _stream_expired(self) -> None:
@@ -580,7 +632,9 @@ class GoveeEavesDevice:
         """Show the first frame now, then keep sending one frame per ``interval`` seconds in
         the background until streaming stops, a segment is set or something else streams."""
         first = [protocol.clamp_rgb(c) for c in next(frames)]
-        protocol.razer_frame(self._split(first)[0])  # raise bad input here, not later
+        self._picture_message(self._split(first)[0])  # raise bad input here, not later
+        if self.sketching or any(member.sketching for member in self._members):
+            interval = max(interval, SKETCH_MIN_INTERVAL)
         await self.async_stream(first, hold=False)
         for device in (self, *self._members):
             device._cancel_keepalive()  # the next steps keep it going
@@ -619,8 +673,7 @@ class GoveeEavesDevice:
 
     async def _send_step(self, colors: Sequence[Sequence[int]]) -> None:
         # Once: the next frame follows soon anyway, and repeats would slow it.
-        message = protocol.razer_message(protocol.razer_frame(colors))
-        await self._send([message], repeat=1)
+        await self._send([self._picture_message(colors)], repeat=1)
         self._show_frame(colors)
 
     async def _async_cancel_effect(self) -> None:
@@ -631,19 +684,44 @@ class GoveeEavesDevice:
                 await task
         self.effect = None
 
-    async def async_stream_stop(self) -> None:
+    async def async_stream_stop(self, *, restore: bool = True) -> None:
+        """Stop streaming. ``restore=False`` is for callers that show something new right
+        after. It only matters on sketch lights, which never go back by themselves."""
         self._set_layers([])
         self._cancel_keepalive()
         await self._async_cancel_effect()
         self._last_frame = None
         self.frame = None
         was_streaming, self.streaming = self.streaming, False
-        # If the exit command never arrives the controller stays in streaming mode, so
-        # send extra copies of it.
-        await self._send([protocol.razer_message(protocol.RAZER_OFF)], repeat=5)
+        before = self._before_stream
+        if not self.sketching:
+            # If the exit command never arrives the controller stays in streaming mode, so
+            # send extra copies of it.
+            await self._send([protocol.razer_message(protocol.RAZER_OFF)], repeat=5)
         if was_streaming:
             self._restore_look()
             self._notify()
+            if self.sketching and restore and before:
+                await self._async_show_again(*before)
             for member in self._members:
                 if member.streaming:
-                    await member.async_stream_stop()
+                    await member.async_stream_stop(restore=restore)
+
+    async def _async_show_again(
+        self, segments: Mapping[int, protocol.RGB | None], scene: str | None
+    ) -> None:
+        """Sketch lights keep a sketch until told otherwise, so send the look from before
+        it: the Govee scene, or the segment colors. Segments that were never set since
+        start-up get the whole run's color."""
+        if scene and (found := self.scenes.get(scene)):
+            frames = protocol.scene_frames(found.code, found.param)
+            await self._send([protocol.pt_real_message(frames)])
+            return
+        colors = {seg: rgb or self.rgb for seg, rgb in segments.items()}
+        if not colors:
+            return
+        self.segment_colors = dict(colors)
+        self._notify()
+        await self._send(
+            [protocol.pt_real_message([f]) for f in protocol.segment_color_frames(colors)]
+        )

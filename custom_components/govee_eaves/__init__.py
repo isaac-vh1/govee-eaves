@@ -45,6 +45,7 @@ from .const import (
     ATTR_SEGMENTS,
     ATTR_SPEED,
     ATTR_TURN_ON,
+    CONF_BULB_MODE,
     CONF_FOLLOW,
     CONF_GOVEE_ID,
     CONF_HIDE_FOLLOWED,
@@ -68,6 +69,7 @@ from .const import (
     SERVICE_STREAM_LIGHTS,
     SERVICE_STREAM_PATTERN,
     SERVICE_STREAM_STOP,
+    default_bulb_mode,
 )
 from .device import GoveeEavesDevice
 from .panel import CALENDARS, HOUSES, async_setup_panel, signal
@@ -97,12 +99,14 @@ def entry_option(entry: ConfigEntry, key: str, default: Any = None) -> Any:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -> bool:
+    model = entry_option(entry, CONF_MODEL, "")
     device = GoveeEavesDevice(
         hass,
         host=entry.data[CONF_HOST],
         segments=int(entry_option(entry, CONF_SEGMENTS)),
         lights=int(entry_option(entry, CONF_LIGHTS, 0)),
         repeat=int(entry_option(entry, CONF_REPEAT, DEFAULT_REPEAT)),
+        bulb_mode=entry_option(entry, CONF_BULB_MODE, default_bulb_mode(model)),
     )
     device.entry_id = entry.entry_id
     await device.async_set_own(hass.data[HOUSES].get(entry.entry_id, "effects", []))
@@ -120,7 +124,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeEavesConfigEntry) -
     await device.async_start()
     entry.runtime_data = device
     # The device exists even without segment entities, so services can target it.
-    model = entry_option(entry, CONF_MODEL, "")
     dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, entry.entry_id)},

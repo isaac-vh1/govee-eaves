@@ -2,7 +2,7 @@
 
 Per-segment and per-bulb control of **Govee Permanent Outdoor Lights 2** in Home Assistant, controlled locally over your network. No account or API key.
 
-Built for the **H705F** (150 ft, sold at Costco as the "Elite"), and it also covers the H705D (50 ft) and H705E (100 ft).
+Built for the **H705F** (150 ft, sold at Costco as the "Elite"), and it also covers the H705D (50 ft) and H705E (100 ft). The first-generation **Permanent Outdoor Lights** (H705B 50 ft, H705A 100 ft, H705C 150 ft) work too, with a few differences: see [First-generation lights](#first-generation-lights-h705a-h705b-h705c).
 
 | What | Status |
 |---|---|
@@ -13,6 +13,8 @@ Built for the **H705F** (150 ft, sold at Costco as the "Elite"), and it also cov
 | Patterns: red/green alternating, blocks of color | Works |
 | One color per **bulb** (streaming mode) | Confirmed on a real H705E, all 72 bulbs |
 | Animated effects: chase, twinkle, color wipe, candy cane | Built on streaming mode |
+| First-generation lights (H705A/B/C): segments | Same packet as above; reported working on a real H705C and H705A |
+| First-generation lights: one color per bulb (sketch mode) | Packets match a Govee app capture on an H705C byte for byte; untested here |
 
 It runs **alongside** Home Assistant's built-in *Govee lights local* integration, which still handles on/off, whole-run color and state. It doesn't touch UDP port 4002 while that integration is installed, so the two don't fight over the port.
 
@@ -185,6 +187,22 @@ For `twinkle`, the first color is the background and the others sparkle. An effe
 
 Colors can be `[r, g, b]`, `#rrggbb`, or a name. `green`, `warm white`, `cool white` and `amber` are tuned for lights. Other names follow web colors.
 
+## First-generation lights (H705A, H705B, H705C)
+
+| Model | Length | Bulbs | Segments of 4 |
+|---|---|---|---|
+| H705B | 50 ft | 36 | 9 |
+| H705A | 100 ft | 72 | 18 |
+| H705C | 150 ft | 108 | 27 |
+
+These are picked automatically when the lights are found on your network. If you've added or removed light strings, the counts follow the bulbs actually installed: one H705C with 84 bulbs had 21 segments.
+
+- **Segments, scenes, on/off and brightness** work as on the second generation. The segment packet is the same one, and one user reported it working on a real H705C and H705A.
+- **Single bulbs** use *sketch* mode instead of streaming. In the only report so far, an H705C ignored the stream that the second generation takes, but showed a picture sent the way the Govee app's sketch tool sends it. The packets here match that capture byte for byte, but nobody has tested this integration on first-generation lights yet.
+- A sketch stays on the lights by itself, so *hold* does nothing in sketch mode. *Stop streaming* sends the segment colors or scene from before again, because sketch lights don't go back on their own. Segments that were never set since Home Assistant started get the whole run's color.
+- **Animations** are sent as a new sketch every step, at most 4 steps a second. Nobody knows yet how fast the controller takes sketches, so they may look slow or stutter.
+- If *Identify lights* shows nothing, open the integration's options and switch *How single bulbs are colored* to *Stream*, then try again. The same switch lets a second-generation set try sketches.
+
 ## Things to know
 
 - **State is assumed.** Over LAN the controller can't report segment colors, so the segment lights show what Home Assistant last sent. Following another light catches whole-run changes, but not segment colors or scenes picked in the Govee app.
@@ -194,7 +212,7 @@ Colors can be `[r, g, b]`, `#rrggbb`, or a name. `green`, `warm white`, `cool wh
 
 ## Credits
 
-Protocol details come from public community research: the segment frame format and H705E captures from [govee-local-api](https://github.com/Galorhallen/govee-local-api), the scene format from [govee2mqtt](https://github.com/wez/govee2mqtt) and govee-local-api, and the streaming format from community reverse-engineering of Govee's DreamView mode. This code is an independent implementation.
+Protocol details come from public community research: the segment frame format and H705E captures from [govee-local-api](https://github.com/Galorhallen/govee-local-api), the scene format from [govee2mqtt](https://github.com/wez/govee2mqtt) and govee-local-api, the streaming format from community reverse-engineering of Govee's DreamView mode, and the first-generation segment and sketch packets from a report in [ha-liday-show issue 583](https://github.com/gdeboos/ha-liday-show/issues/583). This code is an independent implementation.
 
 ## License
 

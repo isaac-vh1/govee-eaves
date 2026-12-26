@@ -15,7 +15,9 @@ from homeassistant.helpers import selector
 
 from . import discovery, set_hidden
 from .const import (
+    BULB_MODES,
     BUILTIN_DOMAIN,
+    CONF_BULB_MODE,
     CONF_FOLLOW,
     CONF_GOVEE_ID,
     CONF_HIDE_FOLLOWED,
@@ -29,6 +31,7 @@ from .const import (
     DOMAIN,
     MATTER_DOMAIN,
     MODELS,
+    default_bulb_mode,
 )
 from .protocol import MAX_SEGMENTS, MAX_STREAM_LIGHTS
 
@@ -67,6 +70,7 @@ def counts_schema(
     follow: str | None,
     hide: bool,
     repeat: int | None,
+    bulb_mode: str,
 ) -> vol.Schema:
     fields: dict[Any, Any] = {
         vol.Required(CONF_SEGMENTS, default=segments): _number(1, MAX_SEGMENTS),
@@ -83,6 +87,13 @@ def counts_schema(
         ),
         vol.Required(CONF_HIDE_FOLLOWED, default=hide): selector.BooleanSelector(),
         vol.Required(CONF_SEGMENT_ENTITIES, default=entities): selector.BooleanSelector(),
+        vol.Required(CONF_BULB_MODE, default=bulb_mode): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=list(BULB_MODES),
+                translation_key=CONF_BULB_MODE,
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        ),
     }
     if repeat is not None:
         fields[vol.Required(CONF_REPEAT, default=repeat)] = _number(1, 5)
@@ -197,6 +208,7 @@ class GoveeEavesConfigFlow(ConfigFlow, domain=DOMAIN):
                 only_builtin_light(self.hass),
                 True,
                 None,
+                default_bulb_mode(self._data[CONF_MODEL]),
             ),
             description_placeholders={"model": model["label"]},
         )
@@ -226,5 +238,6 @@ class GoveeEavesOptionsFlow(OptionsFlow):
                 current.get(CONF_FOLLOW, only_builtin_light(self.hass)),
                 bool(current.get(CONF_HIDE_FOLLOWED, True)),
                 int(current.get(CONF_REPEAT, DEFAULT_REPEAT)),
+                current.get(CONF_BULB_MODE, default_bulb_mode(current.get(CONF_MODEL))),
             ),
         )
