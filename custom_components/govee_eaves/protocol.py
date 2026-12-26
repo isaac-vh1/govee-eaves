@@ -106,18 +106,21 @@ def upload_frames(kind: int, data: bytes) -> list[bytes]:
     The first frame is ``a3 00 01 <frame count> <kind>`` and the first 14 bytes; the next
     ones are ``a3 <number>`` and 17 bytes each. The last is numbered ``ff``. This is the
     same layout as a scene's parameters in ``scene_frames``.
+
+    There are always at least two frames, because that is the only layout seen working on
+    first-generation lights: data that fits in the first frame gets an empty ``a3 ff``
+    frame after it. On a real first-generation set, Identify lights (two frames) worked but
+    picking a few bulbs (one ``a3 ff`` frame, the only difference) did not.
     """
     first, rest = FRAME_BODY_SIZE - 5, FRAME_BODY_SIZE - 2
     pieces = [data[:first]]
-    pieces += [data[i : i + rest] for i in range(first, len(data), rest)]
+    pieces += [data[i : i + rest] for i in range(first, len(data), rest)] or [b""]
     count = len(pieces)
     if count > MAX_UPLOAD_FRAMES:
         raise ValueError(f"an upload holds at most {MAX_UPLOAD_FRAMES} frames, got {count}")
     frames = [ble_frame(bytes([0xA3, 0x00, 0x01, count, kind]) + pieces[0])]
     for i, piece in enumerate(pieces[1:], start=1):
         frames.append(ble_frame(bytes([0xA3, 0xFF if i == count - 1 else i]) + piece))
-    if count == 1:  # a single frame is also the last one
-        frames[0] = ble_frame(bytes([0xA3, 0xFF, 0x01, count, kind]) + pieces[0])
     return frames
 
 

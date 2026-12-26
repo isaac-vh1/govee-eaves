@@ -208,3 +208,14 @@ async def test_found_first_generation_lights_get_their_numbers(
     assert flow["type"] is FlowResultType.CREATE_ENTRY
     assert flow["data"][CONF_MODEL] == "H705A"
     await hass.async_block_till_done()
+
+
+async def test_picking_a_few_bulbs_sends_two_upload_frames(hass: HomeAssistant, controller) -> None:
+    """A few picked bulbs fit in one upload frame; they still go out as two, the layout
+    that Identify lights uses and that worked on a real first-generation set."""
+    entry = await setup(hass, lights=72, segments=18)
+    entry.runtime_data.power = True
+    await entry.runtime_data.async_paint([5, 6, 7], {"type": "color", "rgb": [0, 255, 0]})
+    (sent,) = sketches(controller)
+    assert [frame[:2].hex() for frame in sent] == ["a300", "a3ff", "3305"]
+    assert sent[0][2:5] == bytes([0x01, 0x02, 0x03])

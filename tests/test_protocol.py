@@ -138,11 +138,19 @@ def test_sketch_brightness_is_clamped():
     assert protocol.sketch_data([(1, 2, 3)], -5)[2] == 0
 
 
-def test_short_upload_is_one_last_frame():
+def test_short_upload_still_has_two_frames():
+    # On a real first-generation set, picking a few bulbs (a sketch that fits in one frame,
+    # then sent as a single "a3 ff" frame) did nothing. Keep the captured two-frame layout.
     frames = protocol.upload_frames(protocol.SKETCH_KIND, bytes(range(1, 8)))
     assert [f.hex() for f in frames] == [
-        protocol.ble_frame(bytes([0xA3, 0xFF, 0x01, 0x01, 0x03, *range(1, 8)])).hex()
+        protocol.ble_frame(bytes([0xA3, 0x00, 0x01, 0x02, 0x03, *range(1, 8)])).hex(),
+        protocol.ble_frame(bytes([0xA3, 0xFF])).hex(),
     ]
+
+
+def test_upload_that_exactly_fills_the_first_frame():
+    frames = protocol.upload_frames(protocol.SKETCH_KIND, bytes(range(1, 15)))
+    assert [f[:4].hex() for f in frames] == ["a3000102", "a3ff0000"]
 
 
 def test_long_upload_numbers_its_frames():
