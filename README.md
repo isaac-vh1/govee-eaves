@@ -85,7 +85,7 @@ After saving, the effect works like any other animation: on the whole house or a
 
 ### Effect groups
 
-Effects are in tabs: favorites, your own, animations, and each scene category. **+ Group** makes a tab of your own, such as *Game day*, with any mix of your effects, animations and Govee scenes. Groups also show on the dashboard card, unless you turn that off for a group.
+Effects are in tabs: favorites, your own, and most of Govee's scene categories. The built-in animations, such as *Rainbow* and *Candy cane scroll*, are found by searching, can be added to a group, and are listed when you pick a part of the house. **+ Group** makes a tab of your own, such as *Game day*, with any mix of your effects, animations and Govee scenes. Groups also show on the dashboard card, unless you turn that off for a group.
 
 ### The calendar
 

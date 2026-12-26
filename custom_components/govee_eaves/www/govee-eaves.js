@@ -66,6 +66,31 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+/** Effects without a tab of their own. Searching still finds them. */
+const NO_TAB = new Set(["animations", "scenes:Zootopia 2", "scenes:Texas A&M"]);
+
+/** Mark every side of a box where there is more to scroll to, which then fades (see STYLES). */
+function fadeEnds(box) {
+  const update = () => {
+    const mark = (name, more) => box.classList.toggle(name, more);
+    mark("more-before", box.scrollLeft > 2);
+    mark("more-after", box.scrollLeft + box.clientWidth < box.scrollWidth - 2);
+    mark("more-above", box.scrollTop > 2);
+    mark("more-below", box.scrollTop + box.clientHeight < box.scrollHeight - 2);
+  };
+  box.classList.add("fades");
+  box.addEventListener("scroll", update, { passive: true });
+  const sizes = new ResizeObserver(update);
+  const watch = () => {
+    sizes.disconnect();
+    for (const node of [box, ...box.children]) sizes.observe(node);
+    update();
+  };
+  new MutationObserver(watch).observe(box, { childList: true });
+  watch();
+  return box;
+}
+
 function svg(tag, attrs = {}) {
   const node = document.createElementNS(SVG, tag);
   for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
@@ -939,7 +964,15 @@ const STYLES = `
   .muted { color: var(--secondary-text-color); font-size: 14px; line-height: 1.4; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; }
   .choice button[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
-  .strip { display: flex; gap: 8px; overflow-x: auto; padding: 3px 3px 8px; margin: 0 -3px; scrollbar-width: thin; } .strip > * { flex: none; }
+  .strip { display: flex; overflow-x: auto; scrollbar-width: thin; border: 1px solid var(--divider-color); }
+  .strip > button { flex: 1 0 auto; border: 0; border-radius: 0; min-height: 42px; } .strip > button + button { border-left: 1px solid var(--divider-color); }
+  .strip > button:focus-visible { outline-offset: -3px; } .strip > button[aria-pressed=true]:focus-visible { outline-color: currentColor; }
+  .fades:not(dialog) { --across: linear-gradient(to right, transparent, #000 var(--before, 0px), #000 calc(100% - var(--after, 0px)), transparent); --along: linear-gradient(transparent, #000 var(--above, 0px), #000 calc(100% - var(--below, 0px)), transparent); }
+  .more-before { --before: 44px; } .more-after { --after: 44px; }
+  .more-above { --above: 36px; } .more-below { --below: 36px; }
+  :is(.more-before, .more-after):not(dialog) { -webkit-mask-image: var(--across); mask-image: var(--across); }
+  :is(.more-above, .more-below):not(dialog) { -webkit-mask-image: var(--along); mask-image: var(--along); }
+  dialog input[type=text][aria-invalid=true] { border-color: var(--error-color, #db4437); }
   .new { border-style: dashed; }
   .chip { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 18px; overflow: hidden; }
   .chip button { border: 0; border-radius: 0; }
@@ -1214,7 +1247,7 @@ class EavesPanel extends EavesBase {
       type: "search", placeholder: "Find an effect", "aria-label": "Find an effect",
       oninput: () => this.listEffects(),
     });
-    this.tabs = el("div", { class: "strip choice", role: "group", "aria-label": "Effects by group" });
+    this.tabs = fadeEnds(el("div", { class: "strip choice", role: "group", "aria-label": "Effects by group" }));
     this.effects = el("div", { class: "chips" });
     this.effectNote = el("p", { class: "muted under-chips" });
     this.mode ??= "color";
@@ -1281,10 +1314,10 @@ class EavesPanel extends EavesBase {
     this.view.setPicked(this.chosen);
     this.scopeBox.replaceChildren(...[
       el("h2", {}, "What to change"),
-      el("div", { class: "chips choice scopes" },
+      fadeEnds(el("div", { class: "chips choice scopes" },
         chip("Whole house", !scope, () => this.setScope(null)),
         ...parts.map((p) => chip(p.name, scope?.ref === p.ref, () => this.setScope({ ref: p.ref }))),
-        chip("Pick bulbs", Boolean(picking), () => this.setScope({ bulbs: new Set(this.chosen ?? []) }))),
+        chip("Pick bulbs", Boolean(picking), () => this.setScope({ bulbs: new Set(this.chosen ?? []) })))),
       picking ? el("div", { class: "row part" },
         el("label", { class: "field" }, "Bulbs", el("input", {
           type: "text", class: "ranges", value: rangesText(picking), placeholder: "1-8, 12", inputMode: "text",
@@ -1416,7 +1449,15 @@ class EavesPanel extends EavesBase {
     const listKinds = () => kindBox.replaceChildren(choice("Movement", Object.entries(KINDS).map(([id, k]) => [id, k.label]), effect.kind,
       (id) => { effect.kind = id; listSettings(); draw(); }));
 
-    const name = el("input", { type: "text", maxLength: 60, value: effect.name, "aria-label": "Name", placeholder: "Name, for example: Team colors" });
+    const unnamed = el("p", { class: "problem", role: "alert", hidden: true }, "Give the effect a name.");
+    const name = el("input", {
+      type: "text", maxLength: 60, value: effect.name, "aria-label": "Name", "aria-required": "true", placeholder: "Name, for example: Team colors",
+      oninput: () => needName(false),
+    });
+    const needName = (missing) => {
+      unnamed.hidden = !missing;
+      name.setAttribute("aria-invalid", String(missing));
+    };
     const problem = el("p", { class: "problem", role: "alert", hidden: true });
     const save = el("button", { class: "main" }, "Save");
     const fail = (text) => { problem.textContent = text; problem.hidden = !text; };
@@ -1440,7 +1481,12 @@ class EavesPanel extends EavesBase {
       onsubmit: async (ev) => {
         ev.preventDefault();
         effect.name = name.value.trim();
-        if (!effect.name) return fail("Give the effect a name.");
+        if (!effect.name) {
+          needName(true);
+          name.focus({ preventScroll: true });
+          dialog.scrollTop = 0;
+          return;
+        }
         await finish(async () => {
           const lists = await this.ask("save_effect", { entry_id: light.entry_id, effect });
           const collections = lists.collections.map((c) => {
@@ -1458,14 +1504,13 @@ class EavesPanel extends EavesBase {
         if (!dialog.isConnected && this.nowPlaying() !== effect.name) this.pick(effect.name);
       },
     },
-    el("h2", {}, given ? "Change effect" : "New effect"), name,
+    el("h2", {}, given ? "Change effect" : "New effect"), name, unnamed,
     el("div", { class: "part effect-view" }, view.box),
     given ? null : el("h3", {}, "Start from"),
     given ? null : el("div", { class: "chips" }, ...Object.entries(STARTS).map(([label, start]) => el("button", {
       type: "button",
       onclick: () => {
         Object.assign(effect, { width: 3, gap: 0, speed: 5, direction: "forward", soft: false, sparkle: 0 }, start, { colors: start.colors.map(rgb) });
-        if (!name.value.trim() || STARTS[name.value]) name.value = label;
         pickColor(0);
         listKinds();
         listSettings();
@@ -1504,11 +1549,14 @@ class EavesPanel extends EavesBase {
   listEffects() {
     const admin = this._hass.user?.is_admin;
     const find = this.search.value.trim().toLowerCase();
-    const tabs = this.effectTabs(!this.scope).filter((t) => t.effects.length || t.group);
+    const all = this.effectTabs(!this.scope);
+    // Only animations work on a part of the house: few enough to show without tabs.
+    const tabs = this.scope ? [] : all.filter((t) => !NO_TAB.has(t.id) && (t.effects.length || t.group));
+    this.tabs.hidden = Boolean(this.scope);
     // A search looks everywhere, whichever tab is open.
     const open = find ? null : tabs.find((t) => t.id === this.effectTab) ?? tabs[0];
     const shown = open ? open.effects
-      : [...new Set(tabs.flatMap((t) => t.effects))].filter((n) => n.toLowerCase().includes(find));
+      : [...new Set(all.flatMap((t) => t.effects))].filter((n) => n.toLowerCase().includes(find));
     const scroll = this.tabs.scrollLeft;
     this.tabs.replaceChildren(...[
       ...tabs.map((t) => el("button", {
@@ -1529,7 +1577,7 @@ class EavesPanel extends EavesBase {
     ].filter(Boolean));
     const notes = [];
     if (find && !shown.length) notes.push("Nothing matches.");
-    if (open?.group && !shown.length) notes.push(this.scope ? "Nothing in this group can be shown on a part." : "This group is still empty.");
+    if (open?.group && !shown.length) notes.push("This group is still empty.");
     if (this.scope) notes.push("Govee scenes always cover the whole house. Pick Whole house above to use them.");
     else if (!this.light.scenes.length) notes.push("The scene list hasn't been downloaded yet. Reload this page in a minute.");
     this.effectNote.textContent = notes.join(" ");
@@ -1543,7 +1591,7 @@ class EavesPanel extends EavesBase {
     const name = el("input", { type: "text", maxLength: 40, value: group.name, "aria-label": "Name", placeholder: "Name, for example: Game day" });
     const find = el("input", { type: "search", placeholder: "Find an effect", "aria-label": "Find an effect", oninput: () => list() });
     const chosen = el("div", { class: "chips" });
-    const others = el("div", { class: "chips picklist" });
+    const others = fadeEnds(el("div", { class: "chips picklist" }));
     const all = [...light.animations, ...light.scenes];
     const toggle = (n) => {
       group.effects = group.effects.includes(n) ? group.effects.filter((other) => other !== n) : [...group.effects, n];
@@ -2709,6 +2757,7 @@ class EavesPanel extends EavesBase {
   openDialog(label, onclose, ...children) {
     const dialog = el("dialog", { "aria-label": label, onclose: () => { onclose(); dialog.remove(); } }, ...children);
     this.shadowRoot.append(dialog);
+    fadeEnds(dialog);
     dialog.showModal();
     return dialog;
   }
@@ -3020,6 +3069,14 @@ const PANEL_STYLES = `
   input[type=text] { width: 100%; }
   .problem { color: var(--error-color, #db4437); margin: 12px 0 0; } .actions { position: sticky; bottom: -16px; margin: 16px -16px -16px; padding: 12px 16px; background: inherit; border-top: 1px solid var(--divider-color); z-index: 1; }
   dialog form { background: inherit; }
+  dialog { --card: var(--ha-card-background, var(--card-background-color, #fff)); }
+  dialog::before, dialog:not(:has(.actions))::after { content: ""; display: block; position: sticky; z-index: 1; height: 36px; margin: 0 -16px; pointer-events: none; opacity: 0; }
+  dialog::before { top: -16px; margin-top: -16px; margin-bottom: -20px; background: linear-gradient(var(--card), transparent); }
+  dialog:not(:has(.actions))::after { bottom: -16px; margin-top: -20px; margin-bottom: -16px; background: linear-gradient(transparent, var(--card)); }
+  .actions::before, .effect-view::after { content: ""; position: absolute; left: 0; right: 0; height: 36px; pointer-events: none; opacity: 0; }
+  .actions::before { bottom: 100%; background: linear-gradient(transparent, var(--card)); }
+  .effect-view::after { top: 100%; background: linear-gradient(var(--card), transparent); }
+  dialog.more-above:not(:has(.effect-view))::before, dialog.more-below::after, dialog.more-below .actions::before, dialog.more-above .effect-view::after { opacity: 1; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 12px 18px; border-radius: 8px; background: #323232; color: #fff; z-index: 2; }
   @media (max-width: 600px) { .mode { display: block; } main:not(.effects-first) .effects, main.effects-first .colors { display: none; } .scopes { flex-wrap: nowrap; overflow-x: auto; padding: 3px 3px 8px; margin: 0 -3px; } .scopes > * { flex: none; } main { padding: 8px; gap: 8px; } section { padding: 12px; } .stage .house { max-height: 30vh; } .stage .house.building { max-height: 26vh; } .scopes ~ .tip { display: none; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
 `;
@@ -3057,7 +3114,7 @@ class EavesCard extends EavesBase {
     }
     this.now = el("span", { class: "muted" });
     this.chips = el("div", { class: "chips" });
-    this.tabs = el("div", { class: "strip choice", role: "group", "aria-label": "Effect groups" });
+    this.tabs = fadeEnds(el("div", { class: "strip choice", role: "group", "aria-label": "Effect groups" }));
     this.makeView("Your house with its lights");
     this.view.setHouse(this.light.house);
     card.append(
