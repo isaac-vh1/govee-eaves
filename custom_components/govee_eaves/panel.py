@@ -22,13 +22,15 @@ from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
 
-from . import effects, own, scene_view
+from . import effects, own, scene_view, sports
 from .const import CONF_LIGHTS, DOMAIN
 from .device import GoveeEavesDevice
 from .groups import GROUPS_SCHEMA, MAX_BULBS
 from .house import HOUSE_SCHEMA, UNLIT, Houses
 from .schedule import LOOK_SCHEMA, RULES_SCHEMA, Calendar, Slot
 
+# Tabs of effects that are left out until someone brings them back.
+HIDDEN_TABS = ["animations", "scenes:Zootopia 2", "scenes:Texas A&M"]
 PANEL_URL = "govee-eaves"
 STATIC_URL = "/govee_eaves_static"
 HOUSES: HassKey[Houses] = HassKey(f"{DOMAIN}_houses")
@@ -79,6 +81,10 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         ws_save_collections,
         ws_save_joined,
         ws_save_links,
+        ws_save_tabs,
+        ws_teams,
+        ws_save_swatches,
+        ws_save_hidden_parts,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -170,6 +176,9 @@ def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
                 "own": list(device.own.values()),
                 "collections": houses.get(entry.entry_id, "collections", []),
                 "links": houses.links(entry.entry_id),
+                "swatches": houses.get(entry.entry_id, "swatches"),
+                "hidden_parts": houses.get(entry.entry_id, "hidden_parts", []),
+                "hidden_tabs": houses.get(entry.entry_id, "hidden_tabs", HIDDEN_TABS),
                 "own_lights": device.lights,
                 "joined": houses.get(entry.entry_id, "joined", []),
                 "joined_to": houses.joined_to(entry.entry_id),
@@ -379,6 +388,7 @@ def ws_calendar(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
             ],
             "now": describe(now),
             "next": describe(following),
+            "games": calendar.next_games(),
         },
     )
 
@@ -583,7 +593,7 @@ async def ws_save_joined(hass: HomeAssistant, connection, msg: dict[str, Any]) -
     else:
         await houses.async_unjoin(entry_id, device.lights, other_id, _count_of(hass))
     for changed in (entry_id, other_id):
-        await hass.data[CALENDARS][changed].async_refresh()
+        await hass.data[CALENDARS][changed].async_links_changed()
         async_dispatcher_send(hass, signal(changed), "state")
     connection.send_result(msg["id"])
 
@@ -617,4 +627,78 @@ async def ws_save_links(hass: HomeAssistant, connection, msg: dict[str, Any]) ->
         await hass.data[CALENDARS][entry_id].async_links_changed()
     if before["show"] != msg["show"]:
         await hass.config_entries.async_reload(entry_id)  # adds or removes the calendar
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_tabs",
+        vol.Required("entry_id"): str,
+        vol.Required("hidden"): vol.All([vol.All(str, vol.Length(max=100))], vol.Length(max=100)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_tabs(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Which tabs of effects aren't shown."""
+    if _device(hass, connection, msg) is None:
+        return
+    await hass.data[HOUSES].async_save(msg["entry_id"], "hidden_tabs", msg["hidden"])
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/teams",
+        vol.Optional("league"): vol.In(sports.LEAGUES),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_teams(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """The leagues, or the teams in one."""
+    if "league" not in msg:
+        connection.send_result(msg["id"], [[key, name] for key, (name, _) in sports.LEAGUES.items()])
+        return
+    if teams := await sports.async_teams(hass, msg["league"]):
+        connection.send_result(msg["id"], teams)
+    else:
+        connection.send_error(
+            msg["id"], websocket_api.ERR_HOME_ASSISTANT_ERROR, "The teams couldn't be loaded. Try again later."
+        )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_swatches",
+        vol.Required("entry_id"): str,
+        vol.Required("colors"): vol.All(
+            [vol.All(str, vol.Match(r"^[0-9a-f]{6}\Z"))], vol.Length(max=36), vol.Unique()
+        ),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_swatches(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """The colors next to the wheel."""
+    if _device(hass, connection, msg) is None:
+        return
+    await hass.data[HOUSES].async_save(msg["entry_id"], "swatches", msg["colors"])
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/save_hidden_parts",
+        vol.Required("entry_id"): str,
+        vol.Required("hidden"): vol.All([vol.All(str, vol.Length(max=80))], vol.Length(max=300)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_hidden_parts(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Which pieces and groups aren't offered under "What to change"."""
+    if _device(hass, connection, msg) is None:
+        return
+    await hass.data[HOUSES].async_save(msg["entry_id"], "hidden_parts", msg["hidden"])
     connection.send_result(msg["id"])

@@ -87,7 +87,7 @@ After saving, the effect works like any other animation: on the whole house or a
 
 ### Effect groups
 
-Effects are in tabs: favorites, your own, and most of Govee's scene categories. The built-in animations, such as *Rainbow* and *Candy cane scroll*, are found by searching, can be added to a group, and are listed when you pick a part of the house. **+ Group** makes a tab of your own, such as *Game day*, with any mix of your effects, animations and Govee scenes. Groups also show on the dashboard card, unless you turn that off for a group.
+Effects are in tabs: favorites, your own, and most of Govee's scene categories. Open a tab and press *Remove tab* to take it out; *+ Group* also brings removed tabs back. The built-in animations, such as *Rainbow* and *Candy cane scroll*, are found by searching, can be added to a group, and are listed when you pick a part of the house. **+ Group** makes a tab of your own, such as *Game day*, with any mix of your effects, animations and Govee scenes. Groups also show on the dashboard card, unless you turn that off for a group.
 
 ### The calendar
 
@@ -99,6 +99,19 @@ Add **rules**, such as *every day from sunset to 11 PM, warm white*. A rule has:
 Where rules overlap, the higher one in the list wins. Drag a rule by its dots to move it. Tap a day in the month to change just that day, or several days in a row. That comes before every rule, and *Back to normal* undoes it. The month shows the result.
 
 The lights change only when the calendar does. A color or scene picked by hand, or set by an automation, stays until the calendar's next change. At the end of a rule's hours the lights go off. Administrators can change the calendar; everyone can see it.
+
+### Sports
+
+On the *Calendar* tab, press *Add a team*, pick a league (NFL, NBA, WNBA, MLB, NHL, college football and basketball, and several soccer leagues) and a team, then when to show its colors:
+
+- **On days with a game,** at the hours you set, or as a theme whenever the lights are scheduled on.
+- **Before a game,** for as long as you choose.
+- **During a game,** until the result is in, also when it takes longer than usual.
+- **After a win,** for as long as you choose.
+
+Each becomes a rule with an effect in the team's colors, above your other rules. From then on they are like any other rule and effect: change, move or switch them off as you like. Dark team colors are made brighter, since lights can't show them.
+
+Games come from ESPN's public address, which isn't an official service. Only the league and the team are sent, and only while a rule follows a team. The schedule is read every six hours, more often shortly before a game, and the score every minute while one is being played. Without internet the last known schedule stays in use, but a win can't be noticed.
 
 ### Home Assistant's calendars
 

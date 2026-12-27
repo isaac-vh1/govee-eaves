@@ -32,7 +32,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
 
-from . import mix
+from . import mix, sports
 from .device import GoveeEavesDevice
 from .house import Houses
 
@@ -130,6 +130,8 @@ def _hours_for_events(rule: dict[str, Any]) -> dict[str, Any]:
         raise vol.Invalid("a change to certain days can't follow a calendar")
     if rule["event"] and rule["event"]["when"] == "event" and not rule["hours"]:
         raise vol.Invalid("set the hours for all-day events")
+    if rule["game"] and (rule["date"] or rule["event"]):
+        raise vol.Invalid("a rule for a team can't also follow days or a calendar")
     return rule
 
 
@@ -145,6 +147,19 @@ EVENT_SCHEMA = vol.Schema(
         # Minutes to start before the event and to go on after it.
         vol.Optional("before", default=0): vol.All(int, vol.Range(min=0, max=720)),
         vol.Optional("after", default=0): vol.All(int, vol.Range(min=0, max=720)),
+    }
+)
+
+# The games of a team decide when.
+GAME_SCHEMA = vol.Schema(
+    {
+        vol.Required("league"): vol.In(sports.LEAGUES),
+        vol.Required("team"): _matching(r"\d{1,12}", "expected a team"),
+        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=80)),
+        # "day": on days with a game, with the rule's hours or as a theme.
+        # "before" and "win": for "minutes" up to the start, or after winning.
+        vol.Required("when"): vol.In(("day", "before", "during", "win")),
+        vol.Optional("minutes", default=60): vol.All(int, vol.Range(min=1, max=720)),
     }
 )
 
@@ -168,6 +183,7 @@ RULE_SCHEMA = vol.All(
                 None, {vol.Required("start"): MOMENT_SCHEMA, vol.Required("end"): MOMENT_SCHEMA}
             ),
             vol.Optional("event", default=None): vol.Any(None, EVENT_SCHEMA),
+            vol.Optional("game", default=None): vol.Any(None, GAME_SCHEMA),
             vol.Required("look"): LOOK_SCHEMA,
         }
     ),
@@ -264,6 +280,35 @@ def _happens(rule: dict[str, Any], events: Events) -> tuple[list, set[date]]:
     return timed, days
 
 
+def team_key(rule: dict[str, Any]) -> str:
+    return f"{rule['game']['league']}/{rule['game']['team']}"
+
+
+Games = dict[str, list[sports.Game]]
+
+
+def _plays(rule: dict[str, Any], games: Games) -> tuple[list, set[date]]:
+    """The same for a rule that follows a team."""
+    timed, days = [], set()
+    when, extra = rule["game"]["when"], timedelta(minutes=rule["game"]["minutes"])
+    for game in games.get(team_key(rule), []):
+        if (start := sports.begins(game)) is None:
+            day = date.fromisoformat(game["start"])
+        else:
+            day = dt_util.as_local(start).date()
+        if when == "day":
+            days.add(day)
+        elif start is not None:
+            end = datetime.fromisoformat(game["end"])
+            if when == "before":
+                timed.append((start - extra, start, day))
+            elif when == "during":
+                timed.append((start, end, day))
+            elif game["won"]:
+                timed.append((end, end + extra, day))
+    return timed, days
+
+
 def _window(rule: dict[str, Any], day: date, moment: Moment) -> tuple[datetime, datetime] | None:
     if (start := moment(rule["hours"]["start"], day)) is None:
         return None
@@ -280,6 +325,7 @@ def plan(
     last: date,
     moment: Moment,
     events: Events | None = None,
+    games: Games | None = None,
 ) -> list[Slot]:
     """What the calendar shows for windows that start on these days, in order of time."""
     ranked = sorted((r for r in rules if r["enabled"]), key=lambda r: r["date"] is None)
@@ -287,9 +333,12 @@ def plan(
     windows = []
     event_days = {}
     for rank, rule in enumerate(ranked):
-        if not rule.get("event"):
+        if rule.get("event"):
+            timed, event_days[rank] = _happens(rule, events or {})
+        elif rule.get("game"):
+            timed, event_days[rank] = _plays(rule, games or {})
+        else:
             continue
-        timed, event_days[rank] = _happens(rule, events or {})
         for start, end, day in timed:
             # Also one that began earlier and is still going on.
             if day <= last and dt_util.as_local(end).date() >= first:
@@ -372,6 +421,9 @@ class Calendar:
         self._stopped = False
         self._complained: str | None = None
         self._stop_following: list[CALLBACK_TYPE] = []
+        self._games = sports.GameWatch(
+            hass, self._teams, lambda: self.games, self._async_save_games
+        )
 
     @property
     def rules(self) -> list[dict[str, Any]]:
@@ -382,6 +434,33 @@ class Calendar:
         if not self._houses.links(self._entry_id)["events"]:
             return []
         return [rule for rule in self.rules if rule.get("event")]
+
+    @property
+    def games(self) -> Games:
+        return self._houses.get(self._entry_id, "games", {})
+
+    def next_games(self) -> dict[str, dict[str, str | None]]:
+        """The first game that isn't over, for each team."""
+        now, today = dt_util.utcnow(), dt_util.now().date().isoformat()
+        result = {}
+        for key, games in self.games.items():
+            for game in games:
+                start = sports.begins(game)
+                if game["done"] or (game["start"] < today if start is None else game["end"] < now.isoformat()):
+                    continue
+                day = game["start"] if start is None else dt_util.as_local(start).date().isoformat()
+                result[key] = {"title": game["title"], "day": day, "start": start and start.isoformat()}
+                break
+        return result
+
+    def _teams(self) -> set[str]:
+        if self._houses.joined_to(self._entry_id):
+            return set()
+        return {team_key(rule) for rule in self.rules if rule.get("game") and rule["enabled"]}
+
+    async def _async_save_games(self, games: Games) -> None:
+        await self._houses.async_save(self._entry_id, "games", games)
+        await self.async_refresh()
 
     @callback
     def _follow_calendars(self) -> None:
@@ -446,6 +525,7 @@ class Calendar:
     async def async_links_changed(self) -> None:
         self._follow_calendars()
         await self._async_read_events()
+        await self._games.async_look()
         await self.async_refresh()
 
     async def async_start(self) -> None:
@@ -456,10 +536,13 @@ class Calendar:
         self._follow_calendars()
         await self._async_read_events()
         await self.async_refresh(starting=True)
+        # Later, so a slow answer doesn't hold up the lights.
+        self.hass.async_create_background_task(self._games.async_look(), "govee_eaves games")
 
     @callback
     def async_stop(self) -> None:
         self._stopped = True
+        self._games.async_stop()
         self._cancel_timer()
         if self._stop_listening:
             self._stop_listening()
@@ -511,7 +594,7 @@ class Calendar:
         if not self._houses.links(self._entry_id)["events"]:
             rules = [rule for rule in rules if not rule.get("event")]
         events = self._houses.get(self._entry_id, "events", {})
-        return plan(rules, first, last, local_moment(self.hass), events)
+        return plan(rules, first, last, local_moment(self.hass), events, self.games)
 
     def now_and_next(self) -> tuple[Slot | None, Slot | None]:
         now, today = dt_util.utcnow(), dt_util.now().date()
