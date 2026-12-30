@@ -944,8 +944,17 @@ function sample(colors) {
   });
 }
 
+/** [r, g, b, opacity] of a color as the browser reports it, or null for other notations. */
+function readColor(text) {
+  const found = text.match(/^rgba?\(([^)]+)\)$/);
+  if (!found) return null;
+  const [red, green, blue, opacity = 1] = found[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+  return [red, green, blue, opacity];
+}
+
 const STYLES = `
-  :host { display: block; color: var(--primary-text-color); font-family: var(--ha-font-family-body, Roboto, sans-serif); -webkit-font-smoothing: antialiased; }
+  :host { --line: var(--divider-color); --solid: var(--card-background-color, #fff); display: block; color: var(--primary-text-color); font-family: var(--ha-font-family-body, Roboto, sans-serif); -webkit-font-smoothing: antialiased; }
+  :host(.dark) { --line: color-mix(in srgb, var(--primary-text-color) 24%, transparent); --bad: color-mix(in srgb, var(--error-color, #db4437) 70%, #fff); }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   .sky { background: linear-gradient(#10162e, #232c54); border-radius: 12px; overflow: hidden; }
@@ -963,30 +972,30 @@ const STYLES = `
   .house.building { touch-action: none; cursor: grab; }
   .house.picking { touch-action: none; cursor: pointer; }
   button, input, select { font: inherit; color: inherit; }
-  button { cursor: pointer; border: 1px solid var(--divider-color); background: transparent; border-radius: 18px; min-height: 36px; padding: 6px 14px; }
+  button { cursor: pointer; border: 1px solid var(--line); background: transparent; border-radius: 18px; min-height: 36px; padding: 6px 14px; }
   button:hover { border-color: var(--primary-color); }
   button:disabled { opacity: .45; cursor: default; }
   button.main { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
   :is(button, input, select):focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
   input[type=range] { accent-color: var(--primary-color); width: 100%; min-height: 32px; }
-  input[type=number], input[type=search], select { background: var(--primary-background-color); border: 1px solid var(--divider-color); border-radius: 8px; min-height: 36px; padding: 4px 10px; }
+  input[type=number], input[type=search], select { background: var(--primary-background-color); border: 1px solid var(--line); border-radius: 8px; min-height: 36px; padding: 4px 10px; }
   input[type=number] { width: 76px; }
   .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .row > .grow { flex: 1; min-width: 120px; }
   .muted { color: var(--secondary-text-color); font-size: 14px; line-height: 1.4; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; }
   .choice button[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
-  .strip { display: flex; overflow-x: auto; scrollbar-width: thin; border: 1px solid var(--divider-color); }
-  .strip > button { flex: 1 0 auto; border: 0; border-radius: 0; min-height: 42px; } .strip > button + button { border-left: 1px solid var(--divider-color); }
+  .strip { display: flex; overflow-x: auto; scrollbar-width: thin; border: 1px solid var(--line); }
+  .strip > button { flex: 1 0 auto; border: 0; border-radius: 0; min-height: 42px; } .strip > button + button { border-left: 1px solid var(--line); }
   .strip > button:focus-visible { outline-offset: -3px; } .strip > button[aria-pressed=true]:focus-visible { outline-color: currentColor; }
   .fades:not(dialog) { --across: linear-gradient(to right, transparent, #000 var(--before, 0px), #000 calc(100% - var(--after, 0px)), transparent); --along: linear-gradient(transparent, #000 var(--above, 0px), #000 calc(100% - var(--below, 0px)), transparent); }
   .more-before { --before: 44px; } .more-after { --after: 44px; }
   .more-above { --above: 36px; } .more-below { --below: 36px; }
   :is(.more-before, .more-after):not(dialog) { -webkit-mask-image: var(--across); mask-image: var(--across); }
   :is(.more-above, .more-below):not(dialog) { -webkit-mask-image: var(--along); mask-image: var(--along); }
-  dialog input[type=text][aria-invalid=true] { border-color: var(--error-color, #db4437); }
+  dialog input[type=text][aria-invalid=true] { border-color: var(--bad, var(--error-color, #db4437)); }
   .new { border-style: dashed; }
-  .chip { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 18px; overflow: hidden; }
+  .chip { display: inline-flex; border: 1px solid var(--line); border-radius: 18px; overflow: hidden; }
   .chip button { border: 0; border-radius: 0; }
   .chip .star { padding: 6px 12px 6px 4px; color: var(--secondary-text-color); }
   .chip .star[aria-pressed=true] { color: #f5a623; }
@@ -1006,6 +1015,8 @@ class EavesBase extends HTMLElement {
   set hass(hass) {
     const old = this._hass;
     this._hass = hass;
+    // The theme reaches the page's styles a moment after it reaches here.
+    if (old?.themes !== hass.themes || old?.selectedTheme !== hass.selectedTheme) requestAnimationFrame(() => this.matchTheme());
     if (!old) this.start();
     else if (this.light && old.states[this.light.entity_id] !== this.state) this.update();
   }
@@ -1019,6 +1030,36 @@ class EavesBase extends HTMLElement {
   disconnectedCallback() {
     this.unsubscribe();
     this.started = false;
+  }
+
+  /** Themes can have see-through cards. That can't work for a window or for anything content
+   *  scrolls under, so --solid is the card's color as it looks on the page, without gaps. The
+   *  browser is also told whether the theme is dark, for its own menus, pickers and scroll bars. */
+  matchTheme() {
+    if (!this.isConnected) return;
+    const probe = el("span", { hidden: true });
+    this.shadowRoot.append(probe);
+    const look = getComputedStyle(probe);
+    const read = (css) => { probe.style.color = ""; probe.style.color = css; return look.color; };
+    const back = (css) => { probe.style.background = css; return look.backgroundColor; };
+    const text = readColor(read("var(--primary-text-color)"));
+    const dark = text ? text[0] * 0.3 + text[1] * 0.59 + text[2] * 0.11 > 128 : Boolean(this._hass?.themes?.darkMode);
+    let solid = dark ? [28, 28, 28] : [255, 255, 255];
+    let other = null; // a color in another notation, which is used as it is
+    for (const css of ["var(--primary-background-color)", "var(--ha-card-background, var(--card-background-color))"]) {
+      const found = back(css);
+      const color = readColor(found);
+      if (color) {
+        if (color[3]) other = null;
+        solid = solid.map((under, i) => Math.round(under + (color[i] - under) * color[3]));
+      } else if (!found.includes("/")) {
+        other = found;
+      }
+    }
+    probe.remove();
+    this.style.setProperty("--solid", other ?? `rgb(${solid})`);
+    this.style.colorScheme = dark ? "dark" : "light";
+    this.classList.toggle("dark", dark);
   }
 
   async start() {
@@ -1276,7 +1317,7 @@ class EavesPanel extends EavesBase {
     this.makeView("Your house with its lights");
     this.view.setHouse(this.light.house);
     this.view.onBulb((bulb, isFirst) => this.tapBulb(bulb, isFirst), () => Boolean(this.scope?.bulbs));
-    this.scopeBox = el("section");
+    this.scopeBox = el("div");
     this.status = el("div", { class: "grow" });
     this.go = el("button", { class: "main", hidden: true }, "Turn on");
     this.cancel = el("button", { hidden: true, onclick: () => { this.endPreview(); this.update(); } }, "Back to live");
@@ -1288,29 +1329,72 @@ class EavesPanel extends EavesBase {
     this.tabs = fadeEnds(el("div", { class: "strip choice", role: "group", "aria-label": "Effects by group" }));
     this.effects = el("div", { class: "chips" });
     this.effectNote = el("p", { class: "muted under-chips" });
-    this.mode ??= "color";
-    const showMode = () => this.main.classList.toggle("effects-first", this.mode === "effects");
-    showMode();
     const admin = this._hass.user?.is_admin;
+    this.scopeNote = el("div", { class: "row scopenote" });
+    const panes = {
+      color: el("div", { class: "colors" }, this.wheel.root,
+        el("div", {}, this.swatchBox = el("div"),
+          this.darken = el("button", { class: "darken", onclick: () => this.paint({ type: "off" }) }))),
+      scope: this.scopeBox,
+      effects: el("div", { class: "effects" },
+        el("div", { class: "row" }, el("div", { class: "grow" }, this.search),
+          admin ? el("button", { onclick: () => this.editEffect() }, "Make your own") : null),
+        this.tabs, this.effects, this.effectNote),
+    };
+    this.paneTabs = el("div", { class: "panetabs", role: "tablist", "aria-label": "What to set" });
+    for (const [id, label] of [["color", "Color"], ["scope", "What to change"], ["effects", "Effects"]]) {
+      this.paneTabs.append(el("button", {
+        role: "tab", id: `tab-${id}`, "aria-controls": `pane-${id}`, onclick: () => this.openPane(id),
+        onkeydown: (ev) => {
+          const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+          if (!step) return;
+          const all = [...this.paneTabs.children];
+          const next = all[(all.indexOf(ev.currentTarget) + step + all.length) % all.length];
+          next.click();
+          next.focus();
+        },
+      }, label));
+      for (const [key, value] of [["id", `pane-${id}`], ["role", "tabpanel"], ["aria-labelledby", `tab-${id}`]]) panes[id].setAttribute(key, value);
+    }
+    this.panes = panes;
     this.main.append(
       el("section", { class: "stage" },
         this.view.box,
         el("div", { class: "row bar", "aria-live": "polite" }, this.status, this.cancel, this.go)),
-      this.scopeBox,
-      el("section", {}, this.basics(),
-        el("div", { class: "mode" }, choice("What to pick", [["color", "Color"], ["effects", "Effects"]], this.mode, (id) => { this.mode = id; showMode(); })),
-        el("div", { class: "colors" }, this.wheel.root,
-          el("div", {}, this.colorHint = el("p", { class: "muted" }),
-            this.swatchBox = el("div"), this.darken = el("button", { class: "darken", onclick: () => this.paint({ type: "off" }) })))),
-      el("section", { class: "effects" },
-        el("div", { class: "row" }, el("h2", { class: "grow" }, "Effects"), this.search,
-          admin ? el("button", { onclick: () => this.editEffect() }, "Make your own") : null),
-        this.tabs, this.effects, this.effectNote),
+      el("section", {}, this.basics()),
+      el("section", { class: "tabbed" }, this.paneTabs, el("div", { class: "pane" }, this.scopeNote, ...Object.values(panes))),
     );
+    this.openPane(this.pane ?? "color");
     this.wheel.onset = () => this.listSwatches();
     this.listSwatches();
     this.drawScope();
     this.showLive();
+  }
+
+  /** Show one of the tabs under the picture. */
+  openPane(id) {
+    this.pane = id;
+    for (const [key, node] of Object.entries(this.panes)) {
+      node.hidden = key !== id;
+      const tab = this.paneTabs.querySelector(`#tab-${key}`);
+      tab.setAttribute("aria-selected", String(key === id));
+      tab.tabIndex = key === id ? 0 : -1;
+    }
+    this.noteScope();
+    this.fitStage();
+  }
+
+  /** Above the colors and effects: what they change, unless that is the whole house. */
+  noteScope() {
+    const { scope } = this;
+    this.scopeNote.hidden = !scope || this.pane === "scope";
+    if (this.scopeNote.hidden) return;
+    const count = scope.bulbs?.size;
+    const name = scope.ref ? this.parts.find((p) => p.ref === scope.ref)?.name
+      : count ? `${count} picked ${count === 1 ? "bulb" : "bulbs"}` : null;
+    this.scopeNote.replaceChildren(
+      el("span", { class: "grow" }, ...(name ? ["Changes only ", el("strong", {}, name)] : ["No bulbs picked yet. Tap some in the picture."])),
+      el("button", { onclick: () => this.setScope(null) }, "Whole house"));
   }
 
   /** The saved colors: [name, hex]. */
@@ -1412,15 +1496,14 @@ class EavesPanel extends EavesBase {
     this.view.root.classList.toggle("picking", Boolean(picking));
     this.view.setPicked(this.chosen);
     this.scopeBox.replaceChildren(...[
-      el("h2", {}, "What to change"),
-      fadeEnds(el("div", { class: "chips choice scopes" },
+      el("div", { class: "chips choice" },
         chip("Whole house", !scope, () => this.setScope(null)),
         ...listed.map((p) => chip(p.name, scope?.ref === p.ref, () => this.setScope({ ref: p.ref }))),
         chip("Pick bulbs", Boolean(picking), () => this.setScope({ bulbs: new Set(this.chosen ?? []) })),
         admin && removed.length ? el("button", {
           class: "new", "aria-expanded": String(Boolean(this.showRemoved)),
           onclick: () => { this.showRemoved = !this.showRemoved; this.drawScope(); },
-        }, `${removed.length} removed`) : null)),
+        }, `${removed.length} removed`) : null),
       admin && this.showRemoved && removed.length ? el("div", { class: "row part" }, el("span", { class: "muted" }, "Put back:"),
         ...removed.map((p) => el("button", { class: "new", onclick: () => keep(hidden.filter((ref) => ref !== p.ref), scope) }, p.name))) : null,
       admin && scope?.ref ? el("div", { class: "part" }, hidden.includes(scope.ref)
@@ -1433,14 +1516,12 @@ class EavesPanel extends EavesBase {
         })),
         el("button", { disabled: !picking.size, onclick: () => this.setScope({ bulbs: new Set() }) }, "Clear"),
         admin ? el("button", { disabled: !picking.size, onclick: () => this.editGroup({ bulbs: this.chosen }) }, "Save as a group") : null) : null,
-      el("p", { class: `muted under-chips${picking ? "" : " tip"}` }, picking
-        ? "Tap bulbs in the picture to add or remove them, or drag along them."
-        : "Tap a part of the house in the picture to change only that part. The rest stays as it is."),
+      el("p", { class: "muted under-chips" }, picking
+        ? "Tap bulbs in the picture to add or remove them, or drag along them. Then pick a color or an effect."
+        : "You can also tap a part of the house in the picture. Colors and effects then change only that part."),
     ].filter(Boolean));
     const name = scope?.ref ? parts.find((p) => p.ref === scope.ref)?.name : null;
-    this.colorHint.hidden = !scope;
-    this.colorHint.textContent = !scope ? ""
-      : name ? `These colors change only ${name}.` : "These colors change only the picked bulbs.";
+    this.noteScope();
     this.darken.hidden = !scope;
     this.darken.textContent = name ? `Turn off ${name}` : "Turn off these bulbs";
     this.update();
@@ -1686,7 +1767,7 @@ class EavesPanel extends EavesBase {
     const notes = [];
     if (find && !shown.length) notes.push("Nothing matches.");
     if (open?.group && !shown.length) notes.push("This group is still empty.");
-    if (this.scope) notes.push("Govee scenes always cover the whole house. Pick Whole house above to use them.");
+    if (this.scope) notes.push("Govee scenes always cover the whole house. Pick Whole house to use them.");
     else if (!this.light.scenes.length) notes.push("The scene list hasn't been downloaded yet. Reload this page in a minute.");
     this.effectNote.textContent = notes.join(" ");
     this.effectNote.hidden = !notes.length;
@@ -2911,6 +2992,7 @@ class EavesPanel extends EavesBase {
   }
 
   openDialog(label, onclose, ...children) {
+    this.matchTheme();
     const dialog = el("dialog", { "aria-label": label, onclose: () => { onclose(); dialog.remove(); } }, ...children);
     this.shadowRoot.append(dialog);
     fadeEnds(dialog);
@@ -3294,9 +3376,9 @@ const PANEL_STYLES = `
   nav button { opacity: .8; } nav button[aria-selected=true] { opacity: 1; border-color: currentColor; }
   main { max-width: 1000px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
   main > * { min-width: 0; }
-  section, .box { background: var(--ha-card-background, var(--card-background-color)); border: 1px solid var(--divider-color); border-radius: 12px; padding: 16px; }
+  section, .box { background: var(--ha-card-background, var(--card-background-color)); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
   p { margin: 0 0 12px; }
-  .stage { padding: 8px; position: sticky; top: 0; z-index: 1; align-self: start; } .stage.small .turn { display: none; }
+  .stage { background: var(--solid); padding: 8px; position: sticky; top: 0; z-index: 1; align-self: start; } .stage.small .turn { display: none; }
   summary { font-size: 18px; font-weight: 500; cursor: pointer; }
   .palette button { touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .ghost { position: fixed; left: 0; top: 0; z-index: 3; pointer-events: none; margin: -44px 0 0 -30px; padding: 6px 14px; border-radius: 18px; background: var(--primary-color); color: var(--text-primary-color, #fff); width: fit-content; }
@@ -3311,24 +3393,30 @@ const PANEL_STYLES = `
   .swatch[aria-pressed=true] { outline: 3px solid var(--primary-color); outline-offset: 2px; } .add { font-size: 20px; }
   .setting { width: 96px; } .amount { width: 64px; text-align: right; } .choice + .row { margin-top: 12px; } div + div > .choice:first-child { margin-top: 12px; }
   .effect-view { position: sticky; top: -4px; z-index: 1; }
-  .swatch { width: 40px; height: 40px; border-radius: 50%; padding: 0; }
+  .swatch { width: 40px; height: 40px; border-radius: 50%; padding: 0; border-color: color-mix(in srgb, var(--primary-text-color) 35%, transparent); }
   input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--primary-color); }
   .pieces { list-style: none; margin: 12px 0; padding: 0; }
-  .pieces li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; border-top: 1px solid var(--divider-color); }
+  .pieces li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
   .pieces .grow { flex: 1; min-width: 140px; }
   .check { width: fit-content; cursor: pointer; }
-  .dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--divider-color); }
+  .dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--line); }
   .field { display: flex; align-items: center; gap: 6px; }
   .tools { display: flex; gap: 4px; } .tools button { padding: 6px 12px; }
   .handle { border: 0; padding: 6px 8px; margin-left: -8px; font-size: 20px; line-height: 1; color: var(--secondary-text-color); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
-  .dragging { position: relative; z-index: 1; background: var(--ha-card-background, var(--card-background-color)); box-shadow: 0 2px 12px rgba(0,0,0,.45); }
+  .dragging { position: relative; z-index: 1; background: var(--solid); box-shadow: 0 2px 12px rgba(0,0,0,.45); }
   .dragging .handle { cursor: grabbing; }
   .swatches { display: grid; grid-template-columns: repeat(var(--across), 40px); gap: 10px; width: fit-content; } .savecolor { margin-top: 12px; }
+  .tabbed { padding: 0; overflow: hidden; } .pane { padding: 16px; } .pane .colors { margin: 0; } .pane > div > .choice:first-child { margin-top: 0; }
+  .panetabs { display: flex; border-bottom: 1px solid var(--line); }
+  .panetabs button { flex: 1 1 0; min-width: 0; min-height: 50px; padding: 6px 4px; font-weight: 500; border: 0; border-radius: 0; border-bottom: 3px solid transparent; border-top: 3px solid transparent; color: var(--secondary-text-color); }
+  .panetabs button[aria-selected=true] { color: var(--primary-text-color); border-bottom-color: var(--primary-color); background: color-mix(in srgb, var(--primary-color) 14%, transparent); }
+  .panetabs button:focus-visible { outline-offset: -3px; }
+  .scopenote { padding: 0 0 12px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
   .darken { margin-top: 12px; } .under-chips { margin: 12px 0 0; } .ranges { width: 180px !important; }
-  .partrow { border-top: 1px solid var(--divider-color); padding: 12px 0; } .partrow .colors { margin: 12px 0 0; }
+  .partrow { border-top: 1px solid var(--line); padding: 12px 0; } .partrow .colors { margin: 12px 0 0; }
   .pieces input[type=text] { display: block; margin-top: 6px; max-width: 260px; }
   .place { flex-basis: 100%; padding-left: 36px; } .place p { flex-basis: 100%; margin: 0; } .pieces .string { border-top: 2px solid var(--primary-color); }
-  .mode { display: none; margin-top: 12px; } .effects .strip { margin-top: 12px; } .effects .strip + .chips { margin-top: 8px; }
+  .effects .strip { margin-top: 12px; } .effects .strip + .chips { margin-top: 12px; }
   .picklist { max-height: 32vh; overflow-y: auto; margin-top: 12px; padding: 3px; } input[type=search] { max-width: 100%; }
   .gear { font-size: 22px; line-height: 1; padding: 4px 12px; }
   .under { margin: 4px 8px 4px; } .last { margin-bottom: 0; }
@@ -3343,32 +3431,31 @@ const PANEL_STYLES = `
   .number { display: flex; justify-content: space-between; font-size: 13px; }
   .entry { display: flex; align-items: center; gap: 5px; min-width: 0; }
   .label { font-size: 12px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .sample { flex: none; width: 14px; height: 14px; border-radius: 4px; border: 1px solid var(--divider-color); }
+  .sample { flex: none; width: 14px; height: 14px; border-radius: 4px; border: 1px solid var(--line); }
   .list { list-style: none; margin: 0; padding: 0; }
-  .list li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; border-top: 1px solid var(--divider-color); }
+  .list li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
   .list li:first-child { border-top: 0; } .list .sample { width: 24px; height: 24px; }
   .list .grow { min-width: 180px; } .list .disabled > :not(.tools) { opacity: .5; }
-  dialog { width: min(560px, calc(100vw - 16px)); max-height: calc(100dvh - 32px); padding: 16px; border: 1px solid var(--divider-color); border-radius: 16px; background: var(--ha-card-background, var(--card-background-color)); color: var(--primary-text-color); }
+  dialog { width: min(560px, calc(100vw - 16px)); max-height: calc(100dvh - 32px); padding: 16px; border: 1px solid var(--line); border-radius: 16px; background: var(--solid); color: var(--primary-text-color); }
   dialog::backdrop { background: rgba(0,0,0,.55); }
   dialog .house { max-height: 22vh; }
   .pickday[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
   .part { margin-top: 12px; } .part select { max-width: 100%; }
-  .small .wheel { width: 130px; height: 130px; } .colors.small { margin: 0 0 12px; }
+  .small .wheel { width: 130px; height: 130px; } .colors.small { margin: 12px 0; }
   .moment { margin-top: 8px; } .word { width: 44px; }
-  input[type=text], input[type=time], input[type=date] { background: var(--primary-background-color); border: 1px solid var(--divider-color); border-radius: 8px; min-height: 36px; padding: 4px 10px; }
+  input[type=text], input[type=time], input[type=date] { background: var(--primary-background-color); border: 1px solid var(--line); border-radius: 8px; min-height: 36px; padding: 4px 10px; }
   input[type=text] { width: 100%; }
-  .problem { color: var(--error-color, #db4437); margin: 12px 0 0; } .actions { position: sticky; bottom: -16px; margin: 16px -16px -16px; padding: 12px 16px; background: inherit; border-top: 1px solid var(--divider-color); z-index: 1; }
+  .problem { color: var(--bad, var(--error-color, #db4437)); margin: 12px 0 0; } .actions { position: sticky; bottom: -16px; margin: 16px -16px -16px; padding: 12px 16px; background: inherit; border-top: 1px solid var(--line); z-index: 1; }
   dialog form { background: inherit; } .actions .grow { min-width: 0; flex-basis: 0; }
-  dialog { --card: var(--ha-card-background, var(--card-background-color, #fff)); }
   dialog::before, dialog:not(:has(.actions))::after { content: ""; display: block; position: sticky; z-index: 1; height: 36px; margin: 0 -16px; pointer-events: none; opacity: 0; }
-  dialog::before { top: -16px; margin-top: -16px; margin-bottom: -20px; background: linear-gradient(var(--card), transparent); }
-  dialog:not(:has(.actions))::after { bottom: -16px; margin-top: -20px; margin-bottom: -16px; background: linear-gradient(transparent, var(--card)); }
+  dialog::before { top: -16px; margin-top: -16px; margin-bottom: -20px; background: linear-gradient(var(--solid), transparent); }
+  dialog:not(:has(.actions))::after { bottom: -16px; margin-top: -20px; margin-bottom: -16px; background: linear-gradient(transparent, var(--solid)); }
   .actions::before, .effect-view::after { content: ""; position: absolute; left: 0; right: 0; height: 36px; pointer-events: none; opacity: 0; }
-  .actions::before { bottom: 100%; background: linear-gradient(transparent, var(--card)); }
-  .effect-view::after { top: 100%; background: linear-gradient(var(--card), transparent); }
+  .actions::before { bottom: 100%; background: linear-gradient(transparent, var(--solid)); }
+  .effect-view::after { top: 100%; background: linear-gradient(var(--solid), transparent); }
   dialog.more-above:not(:has(.effect-view))::before, dialog.more-below::after, dialog.more-below .actions::before, dialog.more-above .effect-view::after { opacity: 1; }
-  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 12px 18px; border-radius: 8px; background: #323232; color: #fff; z-index: 2; }
-  @media (max-width: 600px) { .mode { display: block; } main:not(.effects-first) .effects, main.effects-first .colors { display: none; } .scopes { flex-wrap: nowrap; overflow-x: auto; padding: 3px 3px 8px; margin: 0 -3px; } .scopes > * { flex: none; } main { padding: 8px; gap: 8px; } section { padding: 12px; } .stage .house { max-height: 30vh; } .stage .house.building { max-height: 26vh; } .scopes ~ .tip { display: none; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
+  .toast { border: 1px solid var(--line); box-shadow: 0 2px 12px rgba(0,0,0,.45); position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 12px 18px; border-radius: 8px; background: #323232; color: #fff; z-index: 2; }
+  @media (max-width: 600px) { main { padding: 8px; gap: 8px; } section { padding: 12px; } section.tabbed { padding: 0; } .pane { padding: 12px; } .panetabs button { font-size: 15px; } .stage .house { max-height: 30vh; } .stage .house.building { max-height: 26vh; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
 `;
 
 class EavesCard extends EavesBase {

@@ -36,6 +36,7 @@ SKETCH_KIND = 0x03  # the multi-frame upload kind of a sketch (scene parameters 
 SKETCH_END = bytes.fromhex("33050a8403")  # sent after the upload; shows the sketch
 MAX_SKETCH_LIGHTS = 256  # light numbers are one byte, counted from 0
 MAX_UPLOAD_FRAMES = 255  # the frame count is one byte
+FIRST_UPLOAD_PIECE = FRAME_BODY_SIZE - 5  # data bytes in the first frame of an upload
 
 
 def clamp_rgb(rgb: Sequence[int]) -> RGB:
@@ -107,12 +108,11 @@ def upload_frames(kind: int, data: bytes) -> list[bytes]:
     ones are ``a3 <number>`` and 17 bytes each. The last is numbered ``ff``. This is the
     same layout as a scene's parameters in ``scene_frames``.
 
-    There are always at least two frames, because that is the only layout seen working on
-    first-generation lights: data that fits in the first frame gets an empty ``a3 ff``
-    frame after it. On a real first-generation set, Identify lights (two frames) worked but
-    picking a few bulbs (one ``a3 ff`` frame, the only difference) did not.
+    First-generation lights need at least two frames with data in both: a single ``a3 ff``
+    frame did nothing (0.6.0), and neither did an empty second one (0.6.1). ``sketch_data``
+    makes its data long enough; anything shorter still gets an empty last frame here.
     """
-    first, rest = FRAME_BODY_SIZE - 5, FRAME_BODY_SIZE - 2
+    first, rest = FIRST_UPLOAD_PIECE, FRAME_BODY_SIZE - 2
     pieces = [data[:first]]
     pieces += [data[i : i + rest] for i in range(first, len(data), rest)] or [b""]
     count = len(pieces)
@@ -127,7 +127,11 @@ def upload_frames(kind: int, data: bytes) -> list[bytes]:
 def sketch_data(colors: Sequence[Sequence[int]], brightness: int = 100) -> bytes:
     """A sketch: ``09 00 <brightness 0-100> <background R G B> <group count>``, then per
     color ``<light count> <R G B> <light numbers from 0>``. Lights in no group show the
-    background, so the most common color becomes the background and is left out."""
+    background, so the most common color becomes the background and is left out.
+
+    A sketch of only a few lights would fit in one upload frame, which the lights don't take
+    (see ``upload_frames``). It then also names some background lights, in the background
+    color. That changes nothing on the lights, but fills the second frame."""
     count = len(colors)
     if not 1 <= count <= MAX_SKETCH_LIGHTS:
         raise ValueError(f"a sketch holds 1 to {MAX_SKETCH_LIGHTS} lights, got {count}")
@@ -135,7 +139,11 @@ def sketch_data(colors: Sequence[Sequence[int]], brightness: int = 100) -> bytes
     for light, rgb in enumerate(colors):
         groups.setdefault(clamp_rgb(rgb), []).append(light)
     background = max(groups, key=lambda color: len(groups[color]))
-    del groups[background]
+    unchanged = groups.pop(background)
+    size = 7 + sum(4 + len(lights) for lights in groups.values())
+    if size <= FIRST_UPLOAD_PIECE:
+        # The last ones, so the second frame doesn't hold only zeros.
+        groups[background] = unchanged[-max(1, FIRST_UPLOAD_PIECE + 1 - size - 4) :]
     data = bytearray([0x09, 0x00, max(0, min(100, int(brightness))), *background, len(groups)])
     # The background has the most lights, so no other color has more than half of 256: the
     # one-byte group and light counts always fit.

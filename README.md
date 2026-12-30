@@ -73,7 +73,7 @@ Each controller is added as its own set of lights first. Then open Settings in t
 
 ### Parts, groups and single bulbs
 
-Under *What to change*, pick a piece of your house, a group, or *Pick bulbs*. You can also tap a part in the picture. Colors and animations then change only those bulbs, and the rest stays as it is.
+The lights page has three tabs under the picture: *Color*, *What to change* and *Effects*. Under *What to change*, pick a piece of your house, a group, or *Pick bulbs*. You can also tap a part in the picture. Colors and animations then change only those bulbs, and the rest stays as it is.
 
 Every piece of the house can be picked right away, and you can name it in Settings. For anything else, make a **group** there: any bulbs, several pieces together, or other groups. *Save as a group* does the same for the bulbs you picked.
 

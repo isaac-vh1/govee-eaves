@@ -124,13 +124,39 @@ def test_sketch_matches_capture():
 
 def test_sketch_puts_the_most_common_color_in_the_background():
     data = protocol.sketch_data([(1, 1, 1), (9, 9, 9), (9, 9, 9), (2, 2, 2)], 40)
+    # 17 bytes, so nothing has to be added to reach the second frame.
     assert data == bytes(
         [0x09, 0x00, 40, 9, 9, 9, 2, 1, 1, 1, 1, 0, 1, 2, 2, 2, 3]
     )
 
 
-def test_sketch_of_one_color_has_no_groups():
-    assert protocol.sketch_data([(5, 6, 7)] * 3) == bytes([0x09, 0x00, 100, 5, 6, 7, 0])
+def test_short_sketch_also_names_background_lights():
+    # Three green lights on black take 14 bytes, exactly the first frame. Light 71 is named
+    # too, in the background color, so the second frame isn't empty.
+    colors = [(0, 255, 0) if i in (4, 5, 6) else (0, 0, 0) for i in range(72)]
+    assert protocol.sketch_data(colors) == bytes(
+        [0x09, 0x00, 100, 0, 0, 0, 2, 3, 0, 255, 0, 4, 5, 6, 1, 0, 0, 0, 71]
+    )
+
+
+@pytest.mark.parametrize("total", [36, 72, 108])
+@pytest.mark.parametrize("picked", range(0, 12))
+def test_every_sketch_has_data_in_its_second_frame(total, picked):
+    """The only layout seen working on first-generation lights. A single frame (0.6.0) and
+    an empty second frame (0.6.1) both did nothing on a real set."""
+    colors = [(0, 255, 0)] * picked + [(0, 0, 0)] * (total - picked)
+    frames = protocol.sketch_frames(colors)
+    assert frames[0][:2].hex() == "a300"
+    assert frames[-2][:2].hex() == "a3ff"
+    assert len(frames) >= 3
+    assert any(frames[-2][2:19])
+    data = frames[0][5:19] + b"".join(f[2:19] for f in frames[1:-1])
+    shown, pos = {}, 7
+    for _ in range(data[6]):
+        n = data[pos]
+        shown |= dict.fromkeys(data[pos + 4 : pos + 4 + n], tuple(data[pos + 1 : pos + 4]))
+        pos += 4 + n
+    assert [shown.get(i, tuple(data[3:6])) for i in range(total)] == colors
 
 
 def test_sketch_brightness_is_clamped():
@@ -139,8 +165,7 @@ def test_sketch_brightness_is_clamped():
 
 
 def test_short_upload_still_has_two_frames():
-    # On a real first-generation set, picking a few bulbs (a sketch that fits in one frame,
-    # then sent as a single "a3 ff" frame) did nothing. Keep the captured two-frame layout.
+    # Sketches are made long enough to never get here; see the test above.
     frames = protocol.upload_frames(protocol.SKETCH_KIND, bytes(range(1, 8)))
     assert [f.hex() for f in frames] == [
         protocol.ble_frame(bytes([0xA3, 0x00, 0x01, 0x02, 0x03, *range(1, 8)])).hex(),
