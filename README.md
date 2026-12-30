@@ -57,37 +57,41 @@ Confirmed on a real 100 ft set (H705E): 72 bulbs in 18 segments of 4. The 50 ft 
 
 - **Lights:** on/off, brightness, a color wheel, animations and Govee scenes. Pick an animation or scene to see it on your house before turning it on. Star your favorites. Govee scenes are grouped by the app's categories. Their colors on screen come from Govee's data, but the movement is an estimate.
 - **Calendar:** see and change what the lights do on every day (next section).
-- **Settings** (the gear, administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. Drag pieces by their dots to reorder them. *Show on my lights* colors each piece on the real lights, so you can match the bulb counts.
+- **House setup** (administrators): build the shape of your light run from straight runs, peaks, slopes, corners and gaps, starting at bulb 1. Drag pieces by their dots to reorder them. *Show on my lights* colors each piece on the real lights, so you can match the bulb counts.
 
 ### Houses with several sides or strings
 
-In Settings, set *Drawing* to **3D** if your lights go around corners. A *House corner* then turns the run to the next side of the house, as an outside or inside corner. Drag the picture sideways, or use its arrows, to walk around the house. The picture on the dashboard card turns too.
+In *House setup*, set *Drawing* to **3D** if your lights go around corners. A *House corner* then turns the run to the next side of the house, as an outside or inside corner. Drag the picture sideways, or use its arrows, to walk around the house. The picture on the dashboard card turns too.
 
-**Drag pieces in the picture to build your house.** Under *Add a piece*, drag one onto a straight run and it becomes part of that run, using some of its bulbs. Drop it anywhere else and it stands on its own, for example a second peak above another. A piece on a straight run slides along it; pull it away to put it somewhere else. Pieces snap together when their ends nearly touch. In 3D, turn the house to its side to move a piece forward or back.
+**Drag pieces in the picture to build your house.** Under *Add a piece*, drag one onto a straight run and it becomes part of that run, using some of its bulbs. Drop it anywhere else and it stands on its own, for example a second peak above another. A piece on a straight run slides along it; pull it away to put it somewhere else. Pieces snap together when their ends nearly touch. In 3D, a picked piece has two arrows: drag them to move it behind or in front of the others, or use *Forward* and *Back* below the picture. An end that you drop on the end or top of another piece joins it there, also when that is further back.
 
 Tap a piece to change its bulbs and slope, or to untick *Lights* for a part of the house that has none. *All pieces* lists exact numbers and the order the string runs in. Add **New string** where another string on the same controller starts.
 
 #### Several controllers on one house
 
-Each controller is added as its own set of lights first. Then open Settings in the page of the one that should come first, and under *Lights on this house* choose **Join** next to the other. Their lengths can differ: bulbs count on from one string to the next. The picture, colors, animations, groups and calendar then cover both, and so does the first one's light entity. Use that entity in automations. *Take out* separates them again.
+Each controller is added as its own set of lights first. Then open *House setup* in the page of the one that should come first, and under *Lights on this house* choose **Join** next to the other. Their lengths can differ: bulbs count on from one string to the next. The picture, colors, animations, groups and calendar then cover both, and so does the first one's light entity. Use that entity in automations. *Take out* separates them again.
 
 ### Parts, groups and single bulbs
 
-The lights page has three tabs under the picture: *Color*, *What to change* and *Effects*. Under *What to change*, pick a piece of your house, a group, or *Pick bulbs*. You can also tap a part in the picture. Colors and animations then change only those bulbs, and the rest stays as it is.
+On the lights page, *What to change* is a bar above the *Color*, *Animations* and *Effects* tabs. Pick a piece of your house, a group, or *Pick bulbs*. You can also tap a part in the picture. Colors and animations then change only those bulbs, and the rest stays as it is.
 
-Every piece of the house can be picked right away, and you can name it in Settings. For anything else, make a **group** there: any bulbs, several pieces together, or other groups. *Save as a group* does the same for the bulbs you picked.
+Every piece of the house can be picked right away, and you can name it in *House setup*. For anything else, make a **group** there: any bulbs, several pieces together, or other groups. *Save as a group* does the same for the bulbs you picked.
 
-Home Assistant keeps sending these mixes, and shows them again after it restarts or after the lights were off. Only colors that fit whole segments stay on without Home Assistant. Govee scenes always cover the whole house.
+Home Assistant keeps sending these mixes, and shows them again after it restarts or after the lights were off. Only colors that fit whole segments stay on without Home Assistant. Govee scenes always cover the whole house, so the *Effects* tab is grey while only a part is picked. The ✎ at the end of the bar chooses which parts it lists.
 
 ### Your own effects
 
-Next to *Animations*, press *Make your own*. Start from an example or from scratch: pick up to 12 colors, then how they move (stay still, move, fill up, twinkle, fade or breathe), how fast and in which direction. Sparkles and fading tails are optional. The picture moves along while you change things.
+The *Animations* tab has two kinds, each with *Make your own*.
+
+**Basic** repeats one pattern. Start from an example or from scratch: pick up to 12 colors, then how they move (stay still, move, fill up, twinkle, fade or breathe), how fast and in which direction. Sparkles and fading tails are optional. The picture moves along while you change things.
+
+**Advanced** is a series of steps on a timeline, for saying what every bulb does and when. Each step has its own start and length, in tenths of a second, and can fade in. In a step, pick bulbs by part, in the picture or by number, and give them a color, a pattern (one of your basic animations) or turn them off. The same pattern in the next step simply runs on. After the last step it repeats, stays as it is or goes dark. Play it or drag along the time to see any moment. First-generation lights can only take four pictures a second, so quicker changes are skipped there; the timing stays right.
 
 After saving, the effect works like any other animation: on the whole house or a part, in the calendar, in the light's effect list, and by name in `govee_eaves.set_lights`. The pencil next to it changes or deletes it. These effects are sent by Home Assistant, so moving ones stop when it does.
 
 ### Effect groups
 
-Effects are in tabs: favorites, your own, and most of Govee's scene categories. Open a tab and press *Remove tab* to take it out; *+ Group* also brings removed tabs back. The built-in animations, such as *Rainbow* and *Candy cane scroll*, are found by searching, can be added to a group, and are listed when you pick a part of the house. **+ Group** makes a tab of your own, such as *Game day*, with any mix of your effects, animations and Govee scenes. Groups also show on the dashboard card, unless you turn that off for a group.
+*Animations* lists your own and the built-in ones, such as *Rainbow* and *Candy cane scroll*. They work on the whole house or a part of it. *Effects* are in tabs of their own: favorites, your groups, and most of Govee's scene categories. Open a tab and press *Remove tab* to take it out; *+ Group* also brings removed tabs back. **+ Group** makes a tab of your own, such as *Game day*, with any mix of your effects, animations and Govee scenes. Groups also show on the dashboard card, unless you turn that off for a group.
 
 ### The calendar
 
@@ -102,23 +106,34 @@ The lights change only when the calendar does. A color or scene picked by hand, 
 
 ### Sports
 
-On the *Calendar* tab, press *Add a team*, pick a league (NFL, NBA, WNBA, MLB, NHL, college football and basketball, and several soccer leagues) and a team, then when to show its colors:
+On the *Calendar* tab, press *Add a team*, pick a team, then when to show something:
 
 - **On days with a game,** at the hours you set, or as a theme whenever the lights are scheduled on.
-- **Before a game,** for as long as you choose.
+- **Before a game,** from as long before as you choose until it starts.
 - **During a game,** until the result is in, also when it takes longer than usual.
 - **After a win,** for as long as you choose.
+- **From before to after a game,** as one stretch. For each end you choose a clock or sun time and a time around the game, and whether the first or the last of the two counts. For example: start at sunset or 60 minutes before the game, whichever is first, and stop at 11 PM or when the game ends, whichever is last.
 
-Each becomes a rule with an effect in the team's colors, above your other rules. From then on they are like any other rule and effect: change, move or switch them off as you like. Dark team colors are made brighter, since lights can't show them.
+Search for any team or league that ESPN covers with a schedule: American football, basketball, baseball, hockey, soccer, Australian football, lacrosse and volleyball, also in college. The best-known leagues are in the list without a search. Rugby and cricket teams can't be followed, as ESPN has no schedules for them.
 
-Games come from ESPN's public address, which isn't an official service. Only the league and the team are sent, and only while a rule follows a team. The schedule is read every six hours, more often shortly before a game, and the score every minute while one is being played. Without internet the last known schedule stays in use, but a win can't be noticed.
+Each moment shows an effect in the team's colors, or any color, animation or scene you pick instead. It becomes a rule above your other rules. From then on they are like any other rule and effect: change, move or switch them off as you like. Dark team colors are made brighter, since lights can't show them.
+
+Games come from ESPN's public address, which isn't an official service. It needs no account and costs nothing, but it can refuse requests. Only the league and the team are sent, and only while a rule follows a team. *Add a team* also sends what you search for. The schedule is read every six hours, more often shortly before a game, and the score every minute while one is being played. Without internet the last known schedule stays in use, but a win can't be noticed.
 
 ### Home Assistant's calendars
 
-Two switches in Settings, both off at first and each usable without the other:
+On the *Calendar* tab, **Add a calendar** works like *Add a team*: choose a calendar, optionally words from the title, and what to show on the days of an event, before, during or after it. *Import from a link* brings in a calendar from elsewhere, by a link in iCal format:
+
+- **Google Calendar:** the calendar's *Secret address in iCal format*, in its settings on a computer.
+- **Apple Calendar:** the link of a calendar shared as *Public Calendar*. Anyone with that link can see it.
+- **Outlook and others:** the ICS link of a published calendar.
+
+The link is saved in Home Assistant's own Remote Calendar integration, which looks for changes once a day. You can remove the calendar there. For quicker updates from Google, use Home Assistant's Google Calendar integration instead.
+
+There are two switches in *House setup*, both off at first (*Add a calendar* turns on the second) and each usable without the other:
 
 - **Show the light schedule in Home Assistant's Calendar** adds a calendar with what your rules come down to. Automations can use it too. You still change the schedule on the Eave lights page.
-- **Let calendar events control the lights** lets a rule follow events in any calendar in Home Assistant, such as Google Calendar or a local one. In a rule, choose *A calendar event*, pick the calendar and type words from the title, such as *Seahawks*. The look then shows during the event, starting earlier or ending later if you like, or at set hours on the days of the event. All-day events use the hours you set.
+- **Let calendar events control the lights** lets a rule follow events in any calendar in Home Assistant, such as Google Calendar or a local one. In a rule, choose *A calendar event*, pick the calendar and type words from the title, such as *Seahawks*. The look then shows during the event, starting earlier or ending later if you like, only before or after it, as one stretch from before to after it, or at set hours on the days of the event. All-day events use the hours you set.
 
 These rules have a priority like any other rule. Events up to about three months ahead are read, a few moments after a calendar changes and at least every 15 minutes. If a calendar can't be reached, the last known events stay in use. Only the times of matching events are stored, not their titles.
 

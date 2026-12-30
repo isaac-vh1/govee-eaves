@@ -1,14 +1,16 @@
 """Games of sports teams, for rules that follow a team.
 
 They come from ESPN's public address, without an account or key. Only the league and the
-team's number are sent, and only while a rule follows a team. It isn't an official service, so
-anything unexpected in an answer is skipped and what was known before stays in use.
+team's number are sent, and only while a rule follows a team. Looking for a team also sends the
+words typed. It isn't an official service, so anything unexpected in an answer is skipped and
+what was known before stays in use.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
@@ -26,9 +28,19 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 URL = "https://site.api.espn.com/apis/site/v2/sports"
+SEARCH_URL = "https://site.web.api.espn.com/apis/search/v2"
 TEAMS: HassKey[dict[str, list[dict[str, Any]]]] = HassKey(f"{DOMAIN}_teams")
+FOUND: HassKey[dict[str, dict[str, Any]]] = HassKey(f"{DOMAIN}_found_teams")
 
-# How long a game usually takes, in minutes. Only used until the real end is known.
+# How long a game usually takes, in minutes. Only used until the real end is known. Rugby and
+# cricket are left out, as there are no schedules per team for them.
+SPORTS = {
+    "football": 195, "basketball": 135, "baseball": 180, "hockey": 165, "soccer": 120,
+    "australian-football": 165, "lacrosse": 135, "volleyball": 135,
+}
+LEAGUE_PATTERN = rf"({'|'.join(SPORTS)})/[a-z0-9_-]+(\.[a-z0-9_-]+)*"
+TEAM_PATTERN = r"\d{1,12}"
+# Listed without a search.
 LEAGUES: dict[str, tuple[str, int]] = {
     "football/nfl": ("NFL", 195),
     "football/college-football": ("College football", 210),
@@ -41,11 +53,7 @@ LEAGUES: dict[str, tuple[str, int]] = {
     "soccer/usa.1": ("MLS", 120),
     "soccer/usa.nwsl": ("NWSL", 120),
     "soccer/eng.1": ("Premier League", 120),
-    "soccer/esp.1": ("LaLiga", 120),
-    "soccer/ger.1": ("Bundesliga", 120),
     "soccer/ita.1": ("Serie A", 120),
-    "soccer/fra.1": ("Ligue 1", 120),
-    "soccer/mex.1": ("Liga MX", 120),
     "soccer/uefa.champions": ("Champions League", 120),
 }
 
@@ -122,10 +130,15 @@ def due(game: Game, now: datetime) -> bool:
     return start is not None and not game["done"] and start <= now < start + LONGEST
 
 
+def usual_length(league: str) -> timedelta:
+    known = LEAGUES.get(league)
+    return timedelta(minutes=known[1] if known else SPORTS[league.partition("/")[0]])
+
+
 async def _async_get(hass: HomeAssistant, path: str, **params: str) -> dict[str, Any] | None:
     try:
         async with async_get_clientsession(hass).get(
-            f"{URL}/{path}", params=params, timeout=ClientTimeout(total=20)
+            path if path.startswith("https:") else f"{URL}/{path}", params=params, timeout=ClientTimeout(total=20)
         ) as response:
             response.raise_for_status()
             answer = await response.json(content_type=None)
@@ -133,6 +146,63 @@ async def _async_get(hass: HomeAssistant, path: str, **params: str) -> dict[str,
         _LOGGER.debug("Could not read %s: %s", path, err)
         return None
     return answer if isinstance(answer, dict) else None
+
+
+def _team(team: dict[str, Any]) -> dict[str, Any]:
+    colors = [team.get("color"), team.get("alternateColor")]
+    return {
+        "id": str(team["id"]),
+        "name": str(team["displayName"]),
+        "short": str(team.get("shortDisplayName") or team["displayName"]),
+        "colors": [c.lower() for c in colors if isinstance(c, str) and len(c) == 6],
+    }
+
+
+async def async_find(hass: HomeAssistant, text: str) -> dict[str, Any] | None:
+    """Teams and leagues of any kind by name, or None when they can't be read."""
+    text = " ".join(text.split()).casefold()
+    known = hass.data.setdefault(FOUND, {})
+    if text in known:
+        return known[text]
+    answers = await asyncio.gather(
+        *(_async_get(hass, SEARCH_URL, query=text, limit="30", type=kind) for kind in ("team", "league"))
+    )
+    if None in answers:
+        return None
+    found: dict[str, Any] = {"teams": [], "leagues": []}
+    for kind, answer in zip(("team", "league"), answers, strict=True):
+        for group in answer.get("results") or []:
+            for item in group.get("contents") or []:
+                league = f"{item.get('sport')}/{item.get('defaultLeagueSlug')}"
+                name = item.get("displayName")
+                if item.get("type") != kind or not name or not re.fullmatch(LEAGUE_PATTERN, league):
+                    continue
+                if kind == "league":
+                    found["leagues"].append({"league": league, "name": str(name)})
+                    continue
+                team = str(item.get("uid")).rpartition("~t:")[2]
+                if re.fullmatch(TEAM_PATTERN, team):
+                    about = LEAGUES[league][0] if league in LEAGUES else item.get("subtitle") or ""
+                    found["teams"].append(
+                        {"league": league, "id": team, "name": str(name), "about": str(about)}
+                    )
+    if len(known) >= 200:
+        known.clear()
+    known[text] = found
+    return found
+
+
+async def async_team(hass: HomeAssistant, league: str, team: str) -> dict[str, Any] | None:
+    """One team with its colors, or None when it can't be read."""
+    answer = await _async_get(hass, f"{league}/teams/{team}")
+    try:
+        return _team(answer["team"]) if answer else None
+    except (KeyError, TypeError):
+        return None
+
+
+async def async_has_schedule(hass: HomeAssistant, league: str, team: str) -> bool:
+    return await _async_schedule(hass, f"{league}/{team}") is not None
 
 
 async def async_teams(hass: HomeAssistant, league: str) -> list[dict[str, Any]]:
@@ -144,16 +214,7 @@ async def async_teams(hass: HomeAssistant, league: str) -> list[dict[str, Any]]:
     teams = []
     try:
         for item in answer["sports"][0]["leagues"][0]["teams"] if answer else []:
-            team = item["team"]
-            colors = [team.get("color"), team.get("alternateColor")]
-            teams.append(
-                {
-                    "id": str(team["id"]),
-                    "name": str(team["displayName"]),
-                    "short": str(team.get("shortDisplayName") or team["displayName"]),
-                    "colors": [c.lower() for c in colors if isinstance(c, str) and len(c) == 6],
-                }
-            )
+            teams.append(_team(item["team"]))
     except (KeyError, IndexError, TypeError):
         _LOGGER.debug("Unexpected list of teams for %s", league)
     teams.sort(key=lambda team: team["name"].casefold())
@@ -222,7 +283,7 @@ class GameWatch:
 
     async def _async_team(self, key: str, old: list[Game]) -> list[Game]:
         league, _, team = key.rpartition("/")
-        length = timedelta(minutes=LEAGUES[league][1])
+        length = usual_length(league)
         now = dt_util.utcnow()
         known = {game["id"]: game for game in old}
         found: dict[str, dict[str, Any]] = {}

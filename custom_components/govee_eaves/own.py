@@ -1,4 +1,6 @@
-"""The user's own effects: a pattern of colors, a movement and optional sparkles.
+"""The user's own effects. A basic one is a pattern of colors, a movement and optional
+sparkles. A timed one ("timeline") is a list of steps, each with its own length and its own
+colors and patterns on any bulbs.
 
 An effect is drawn from the time alone, so it looks the same at every frame rate and several
 can run next to each other at their own speeds.
@@ -7,11 +9,13 @@ can run next to each other at their own speeds.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Callable
 from typing import Any
 
 import voluptuous as vol
 
+from .groups import MAX_BULBS
 from .protocol import RGB
 
 Effect = dict[str, Any]
@@ -26,7 +30,10 @@ RATES = (0.5, 1, 1.5, 2.5, 4, 5, 7, 10, 14, 20)
 SPARKLE_TIME = 0.6  # seconds one sparkle lasts
 MAX_PREVIEW = 600  # frames
 
-EFFECT_SCHEMA = vol.Schema(
+TIMELINE = "timeline"
+ENDS = ("repeat", "hold", "off")  # after the last step: start again, keep it, or go dark
+
+BASIC_SCHEMA = vol.Schema(
     {
         vol.Required("id"): vol.All(str, vol.Length(min=1, max=64)),
         vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=60)),
@@ -45,6 +52,67 @@ EFFECT_SCHEMA = vol.Schema(
 )
 
 
+def _tenths(value: float) -> float:
+    return round(value, 1)
+
+
+def _fades_in_time(step: dict[str, Any]) -> dict[str, Any]:
+    return {**step, "fade": min(step["fade"], step["seconds"])}
+
+
+_RGB = vol.All([vol.All(int, vol.Range(min=0, max=255))], vol.Length(min=3, max=3))
+_STEP_LOOK = vol.Any(
+    vol.Schema({vol.Required("type"): "off"}),
+    vol.Schema({vol.Required("type"): "color", vol.Required("rgb"): _RGB}),
+    # A copy of a basic effect, so changing or deleting that one later changes nothing here.
+    vol.Schema({vol.Required("type"): "pattern", vol.Required("design"): BASIC_SCHEMA}),
+)
+TIMELINE_SCHEMA = vol.Schema(
+    {
+        vol.Required("id"): vol.All(str, vol.Length(min=1, max=64)),
+        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=60)),
+        vol.Required("kind"): TIMELINE,
+        vol.Optional("end", default="repeat"): vol.In(ENDS),
+        vol.Required("steps"): vol.All(
+            [
+                vol.All(
+                    {
+                        vol.Required("seconds"): vol.All(
+                            vol.Coerce(float), vol.Range(min=0.1, max=3600), _tenths
+                        ),
+                        # Seconds to go over from the step before, at the start of this one.
+                        vol.Optional("fade", default=0.0): vol.All(
+                            vol.Coerce(float), vol.Range(min=0, max=3600), _tenths
+                        ),
+                        # Painted in order. Bulbs without a layer are off.
+                        vol.Required("layers"): vol.All(
+                            [
+                                {
+                                    vol.Required("bulbs"): vol.All(
+                                        [vol.All(int, vol.Range(min=1, max=MAX_BULBS))],
+                                        vol.Length(min=1, max=MAX_BULBS),
+                                    ),
+                                    vol.Required("look"): _STEP_LOOK,
+                                }
+                            ],
+                            vol.Length(max=MAX_BULBS),
+                        ),
+                    },
+                    _fades_in_time,
+                )
+            ],
+            vol.Length(min=1, max=200),
+        ),
+    }
+)
+
+
+def EFFECT_SCHEMA(value: Any) -> Effect:  # noqa: N802 - used like the schemas above
+    """Checks an own effect of either sort."""
+    timed = isinstance(value, dict) and value.get("kind") == TIMELINE
+    return (TIMELINE_SCHEMA if timed else BASIC_SCHEMA)(value)
+
+
 def _blend(a: RGB, b: RGB, share: float) -> RGB:
     return tuple(round(x + (y - x) * share) for x, y in zip(a, b, strict=True))  # type: ignore[return-value]
 
@@ -56,7 +124,26 @@ def _chance(bulb: int, turn: int) -> float:
     return ((n ^ (n >> 16)) & 0xFFFFFF) / 0x1000000
 
 
+def colors(effect: Effect) -> list[RGB]:
+    """A few of its colors, for a small sample."""
+    if effect["kind"] != TIMELINE:
+        return effect["colors"][:4]
+    found: dict[RGB, None] = {}
+    for step in effect["steps"]:
+        for item in step["layers"]:
+            look = item["look"]
+            shown = look["design"]["colors"] if look["type"] == "pattern" else [look.get("rgb", OFF)]
+            found.update(dict.fromkeys(tuple(c) for c in shown if any(c)))
+    return list(found)[:4]
+
+
 def moves(effect: Effect) -> bool:
+    if effect["kind"] == TIMELINE:
+        steps = effect["steps"]
+        return len(steps) > 1 or effect["end"] == "off" or steps[0]["fade"] > 0 or any(
+            item["look"]["type"] == "pattern" and moves(item["look"]["design"])
+            for item in steps[0]["layers"]
+        )
     if effect["kind"] == "twinkle":
         return True
     if effect["sparkle"]:
@@ -203,8 +290,60 @@ def _breathe(effect: Effect, colors: list[RGB], count: int) -> Draw:
     return draw
 
 
+def _timeline(effect: Effect, count: int) -> Draw:
+    """Times are whole milliseconds, so a step begins exactly when it should."""
+    steps, starts = effect["steps"], [0]
+    for step in steps:
+        starts.append(starts[-1] + round(step["seconds"] * 1000))
+    total, repeat = starts[-1], effect["end"] == "repeat"
+    pictures: list[list[tuple[dict[str, Any], Draw, int]]] = []
+    for i, step in enumerate(steps):
+        before = pictures[-1] if pictures else []
+        picture = []
+        for item in step["layers"]:
+            look, bulbs = item["look"], len(item["bulbs"])
+            if look["type"] == "pattern":
+                paint = drawing(look["design"], bulbs)
+            else:
+                plain = [tuple(look.get("rgb", OFF))] * bulbs
+                paint = lambda _time, plain=plain: plain  # noqa: E731
+            # The same pattern on the same bulbs as in the step before runs on.
+            begun = next((start for old, _, start in before if old == item), starts[i])
+            picture.append((item, paint, begun))
+        pictures.append(picture)
+
+    def picture_at(step: int, now: int) -> list[RGB]:
+        frame = [OFF] * count
+        for item, paint, begun in pictures[step]:
+            for bulb, color in zip(item["bulbs"], paint((now - begun) / 1000), strict=True):
+                if bulb <= count:
+                    frame[bulb - 1] = color
+        return frame
+
+    def draw(time: float) -> list[RGB]:
+        now = round(time * 1000)
+        if repeat:
+            now %= total
+        elif now >= total and effect["end"] == "off":
+            return [OFF] * count
+        step = min(bisect_right(starts, now), len(steps)) - 1
+        frame, inside = picture_at(step, now), now - starts[step]
+        fade = round(steps[step]["fade"] * 1000)
+        if inside >= fade:
+            return frame
+        if step:
+            old = picture_at(step - 1, now)
+        else:
+            old = picture_at(len(steps) - 1, total + inside) if repeat else [OFF] * count
+        return [_blend(a, b, inside / fade) for a, b in zip(old, frame, strict=True)]
+
+    return draw
+
+
 def drawing(effect: Effect, count: int) -> Draw:
     """A function that gives the colors of ``count`` bulbs at a time in seconds."""
+    if effect["kind"] == TIMELINE:
+        return _timeline(effect, count)
     colors: list[RGB] = [tuple(color) for color in effect["colors"]]  # type: ignore[misc]
     kind = effect["kind"]
     if kind == "still":

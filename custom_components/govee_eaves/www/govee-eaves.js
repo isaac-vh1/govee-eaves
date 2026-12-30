@@ -40,7 +40,8 @@ const KINDS = {
   fade: { label: "Fade between colors", uses: ["speed", "sparkle"] },
   breathe: { label: "Breathe", uses: ["width", "gap", "soft", "speed", "sparkle"] },
 };
-const GAME_TIMES = [["day", "On days with a game"], ["before", "Before a game"], ["during", "During a game"], ["win", "After a win"]];
+const EVENT_TIMES = [["day", "On days with an event"], ["before", "Before an event"], ["during", "During an event"], ["after", "After an event"], ["span", "From before to after an event"]];
+const GAME_TIMES = [["day", "On days with a game"], ["before", "Before a game"], ["during", "During a game"], ["win", "After a win"], ["span", "From before to after a game"]];
 const DIRECTIONS = [["forward", "From bulb 1"], ["back", "To bulb 1"], ["out", "From the middle"], ["in", "To the middle"], ["bounce", "Back and forth"]];
 const STARTS = {
   Stripes: { kind: "scroll", colors: ["ff0000", "ffffff"], width: 3 },
@@ -49,6 +50,13 @@ const STARTS = {
   Snowfall: { kind: "twinkle", colors: ["001030", "ffffff"], speed: 4 },
   Embers: { kind: "twinkle", colors: ["601000", "ff5000", "ffa000"], speed: 6 },
   "Slow fade": { kind: "fade", colors: ["ff0000", "00ff00", "0000ff"], speed: 3 },
+};
+// The built-in animations as patterns for a step of a timed one.
+const BUILT_IN = {
+  "Candy cane scroll": { kind: "scroll", colors: [[255, 0, 0], [255, 255, 255]], width: 3, speed: 6 },
+  Chase: { kind: "scroll", colors: [[255, 0, 0], [0, 255, 0]], width: 1, gap: 2, speed: 6 },
+  "Color wipe": { kind: "wipe", colors: [[255, 0, 0], [0, 255, 0], [255, 255, 255]], speed: 4 },
+  Twinkle: { kind: "twinkle", colors: [[60, 35, 10], [255, 200, 120]], speed: 5 },
 };
 const OFF = "3a4060";
 const UNKNOWN = "8a91b0";
@@ -67,7 +75,8 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
-const SMALL_PICTURE = 88; // pixels high, once scrolled down
+const HOME_ELSEWHERE = ["own", "animations"]; // lists that have their own tab on the lights page
+const SMALL_PICTURE = 72; // pixels high, once scrolled down
 
 /** Mark every side of a box where there is more to scroll to, which then fades (see STYLES). */
 function fadeEnds(box) {
@@ -91,9 +100,10 @@ function fadeEnds(box) {
   return box;
 }
 
-function svg(tag, attrs = {}) {
+function svg(tag, attrs = {}, ...children) {
   const node = document.createElementNS(SVG, tag);
   for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  node.append(...children);
   return node;
 }
 
@@ -588,6 +598,56 @@ class HouseView {
     this.root.querySelector(".chosen")?.remove();
     const line = this.lines[index];
     if (line?.length > 1) this.root.append(svg("polyline", { points: line.map((p) => p.join(",")).join(" "), class: "chosen" }));
+    this.drawArrows(line);
+  }
+
+  /** The direction on the house that a drag of a piece can't follow from this side, as [x, z], and
+   *  what a step that way is in the picture. */
+  get deep() {
+    const angle = (turned * Math.PI) / 180;
+    const [sin, cos] = [Math.sin(angle), Math.cos(angle)];
+    const front = Math.abs(cos) >= Math.abs(sin) - 1e-9;
+    // Away from whoever looks at it.
+    const [x, z] = front ? [0, cos > 0 ? -1 : 1] : [sin > 0 ? -1 : 1, 0];
+    return { x, z, step: [x * cos - z * sin, (x * sin + z * cos) * Math.sin(0.3)] };
+  }
+
+  /** Two arrows on the picked piece, to push it back or pull it forward. */
+  drawArrows(line) {
+    this.root.querySelector(".arrows")?.remove();
+    this.arrows = [];
+    if (!this.grab || !this.shape || !(line?.length > 1)) return;
+    const unit = this.root.viewBox.baseVal.width / 100;
+    const at = line.length % 2 ? line[(line.length - 1) / 2] : [0, 1].map((i) => (line[line.length / 2 - 1][i] + line[line.length / 2][i]) / 2);
+    const { step } = this.deep;
+    const size = Math.hypot(...step);
+    const [dx, dy] = step.map((v) => v / size);
+    const group = svg("g", { class: "arrows" });
+    for (const way of [1, -1]) {
+      const [x, y] = [at[0] + dx * way * unit * 9, at[1] + dy * way * unit * 9];
+      const turn = (Math.atan2(dy * way, dx * way) * 180) / Math.PI;
+      group.append(svg("line", { x1: at[0], y1: at[1], x2: x, y2: y, "stroke-width": unit * 0.7 }),
+        svg("circle", { cx: x, cy: y, r: unit * 2.6 }),
+        svg("path", { d: "M-.6,-1.3L.8,0L-.6,1.3", transform: `translate(${x} ${y}) rotate(${turn}) scale(${unit})` }));
+      this.arrows.push([x, y]);
+    }
+    this.root.append(group);
+  }
+
+  /** Whether the pointer is on one of the arrows. */
+  onArrow(ev) {
+    const [x, y] = this.pointer(ev);
+    const reach = (this.root.viewBox.baseVal.width / 100) * 4;
+    return (this.arrows ?? []).some((at) => Math.hypot(at[0] - x, at[1] - y) < reach);
+  }
+
+  /** What moving an arrow this far in the picture means on the house. */
+  pushBy([dx, dy], fromRight) {
+    const { x, z, step } = this.deep;
+    const size = Math.hypot(...step);
+    // Seen from right in front a step back is tiny in the picture, so don't go all too fast there.
+    const far = (dx * step[0] + dy * step[1]) / (size * Math.max(size, 0.5));
+    return { right: (fromRight ? -1 : 1) * x * far, up: 0, back: -z * far };
   }
 
   /** Where the pointer is, in the units of the picture. */
@@ -688,6 +748,57 @@ class HouseView {
 
 const toHex = (color) => color.map((c) => c.toString(16).padStart(2, "0")).join("");
 
+/** A timed animation: what every bulb shows at any moment. The same as _timeline in own.py. */
+class Timed {
+  /** `steps` are the design's, with `frames` and `interval` added to the patterns. */
+  constructor(design, steps) {
+    this.end = design.end;
+    this.steps = steps;
+    this.starts = [0];
+    for (const step of steps) this.starts.push(this.starts[this.starts.length - 1] + Math.round(step.seconds * 1000));
+    this.total = this.starts[this.starts.length - 1];
+    let before = [];
+    steps.forEach((step, i) => {
+      // The same pattern on the same bulbs as in the step before runs on.
+      for (const layer of step.layers) layer.begun = before.find((old) => old.key === layer.key)?.begun ?? this.starts[i];
+      before = step.layers;
+    });
+  }
+
+  stepAt(now) {
+    const next = this.starts.findIndex((start) => start > now);
+    return Math.min(next < 0 ? this.steps.length : next, this.steps.length) - 1;
+  }
+
+  picture(step, now, total) {
+    const shown = Array(total).fill("000000");
+    for (const layer of this.steps[step].layers) {
+      const frame = layer.frames?.[Math.floor((now - layer.begun) / 1000 / layer.interval + 1e-6) % layer.frames.length];
+      layer.bulbs.forEach((bulb, i) => { if (bulb <= total) shown[bulb - 1] = frame ? frame[i] : layer.color; });
+    }
+    return shown;
+  }
+
+  /** One color per bulb, at a time in seconds. */
+  at(seconds, total) {
+    let now = Math.round(seconds * 1000);
+    const repeat = this.end === "repeat";
+    if (repeat) now %= this.total;
+    else if (now >= this.total && this.end === "off") return Array(total).fill("000000");
+    const step = this.stepAt(now);
+    const shown = this.picture(step, now, total);
+    const [inside, fade] = [now - this.starts[step], Math.round(this.steps[step].fade * 1000)];
+    if (inside >= fade) return shown;
+    const last = this.steps.length - 1;
+    const old = step ? this.picture(step - 1, now, total)
+      : repeat ? this.picture(last, this.total + inside, total) : Array(total).fill("000000");
+    return shown.map((hex, i) => {
+      const from = rgb(old[i]);
+      return hex === old[i] ? hex : toHex(rgb(hex).map((v, k) => Math.round(from[k] + ((v - from[k]) * inside) / fade)));
+    });
+  }
+}
+
 /** Shows looks on a house view, moving where they move. A layer is { bulbs, look }, with bulbs
  *  numbered from 1 or null for all, or { colors } with a function that gives one per bulb.
  *  The frames come from Home Assistant. */
@@ -712,10 +823,21 @@ class Player {
   async frames(effect, count, design) {
     const name = `${count}:${design ? JSON.stringify(design) : effect}`;
     if (!this.cache.has(name)) {
-      if (this.cache.size > 12) this.cache.delete(this.cache.keys().next().value);
+      if (this.cache.size > 40) this.cache.delete(this.cache.keys().next().value);
       this.cache.set(name, this.ask("preview", design ? { design, count } : { effect, count }).catch(() => ({})));
     }
     return this.cache.get(name);
+  }
+
+  /** A timed animation, ready to draw. */
+  async timed(design) {
+    return new Timed(design, await Promise.all(design.steps.map(async (step) => ({
+      ...step,
+      layers: await Promise.all(step.layers.map(async ({ bulbs, look }) => ({
+        bulbs, key: JSON.stringify([bulbs, look]),
+        ...(look.type === "pattern" ? await this.frames("", bulbs.length, look.design) : { color: look.type === "off" ? "000000" : toHex(look.rgb) }),
+      }))),
+    }))));
   }
 
   async start(layers, key) {
@@ -725,10 +847,11 @@ class Player {
       const bulbs = layer.bulbs ?? Array.from({ length: total }, (_, i) => i + 1);
       const { type, rgb: color, effect, design } = layer.look;
       if (type !== "effect") return { bulbs, color: type === "off" ? "000000" : toHex(color) };
-      return { bulbs, ...(await this.frames(effect, Math.max(1, bulbs.length), design)) };
+      const found = await this.frames(effect, Math.max(1, bulbs.length), design);
+      return found.timeline ? { bulbs, timed: await this.timed(found.timeline) } : { bulbs, ...found };
     }));
     if (this.key !== key) return false;
-    if (ready.some((layer) => !layer.colors && !layer.color && !layer.frames)) return false;
+    if (ready.some((layer) => !layer.colors && !layer.color && !layer.frames && !layer.timed)) return false;
     const begin = performance.now();
     const draw = () => {
       const time = (performance.now() - begin) / 1000;
@@ -738,13 +861,18 @@ class Player {
           layer.colors().forEach((c, i) => { shown[i] = c ?? "000000"; });
           continue;
         }
+        if (layer.timed) {
+          const all = layer.timed.at(time, total);
+          for (const bulb of layer.bulbs) if (bulb <= total) shown[bulb - 1] = all[bulb - 1];
+          continue;
+        }
         const frame = layer.frames?.[Math.floor(time / layer.interval) % layer.frames.length];
         layer.bulbs.forEach((bulb, i) => { if (bulb <= total) shown[bulb - 1] = frame ? frame[i] : layer.color; });
       }
       this.view.setColors(shown, this.brightness);
     };
     draw();
-    const moving = ready.some((layer) => layer.frames || layer.colors);
+    const moving = ready.some((layer) => layer.frames || layer.colors || layer.timed);
     if (moving && !matchMedia("(prefers-reduced-motion: reduce)").matches) this.timer = setInterval(draw, 100);
     return true;
   }
@@ -915,6 +1043,21 @@ function teamColors(team) {
   return colors.length > 1 ? colors : [...new Set([...colors, "ffffff", "ffaa50"])].slice(0, 2);
 }
 
+/** When a moment of a game or an event starts and stops, as two short texts. */
+function startStop(id, minutes, thing) {
+  return {
+    before: [`${minutes} min before the ${thing}`, `when the ${thing} starts`],
+    during: [`when the ${thing} starts`, thing === "game" ? "when the result is in" : "when the event ends"],
+    win: ["when the game is won", `${minutes} min later`],
+    after: ["when the event ends", `${minutes} min later`],
+  }[id];
+}
+
+/** The same, to see at a glance. */
+function startStopRows(texts) {
+  return ["Starts", "Stops"].map((word, i) => el("div", {}, el("strong", {}, word), ` ${texts[i]}`));
+}
+
 /** [r, g, b] -> [hue, saturation] for the wheel. */
 function toHs([r, g, b]) {
   const max = Math.max(r, g, b);
@@ -968,6 +1111,7 @@ const STYLES = `
   .face { fill: hsl(228 35% var(--light)); fill-opacity: .86; } .behind { fill-opacity: .7; }
   .turn { position: absolute; bottom: 4px; left: 0; right: 0; display: flex; justify-content: center; align-items: center; gap: 8px; color: #dfe4f7; font-size: 13px; pointer-events: none; }
   .turn button { pointer-events: auto; min-height: 32px; padding: 0 12px; font-size: 20px; line-height: 1; border-color: transparent; background: rgba(16,22,46,.6); } .turn span { min-width: 74px; text-align: center; }
+  .arrows { cursor: grab; } .arrows line { stroke: #fff; opacity: .7; } .arrows circle { fill: #fff; stroke: #0b1026; stroke-width: .3; } .arrows path { fill: none; stroke: #0b1026; stroke-width: .7; stroke-linecap: round; stroke-linejoin: round; }
   .chosen { fill: none; stroke: #fff; stroke-opacity: .55; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
   .house.building { touch-action: none; cursor: grab; }
   .house.picking { touch-action: none; cursor: pointer; }
@@ -1274,19 +1418,19 @@ class EavesPanel extends EavesBase {
     this.main = el("main");
     const tabs = el("nav", { role: "tablist" });
     const admin = this._hass.user?.is_admin;
-    const tabList = [["home", "Lights"], ["calendar", "Calendar"], ...(admin ? [["settings", "⚙"]] : [])];
+    const tabList = [["home", "Lights"], ["calendar", "Calendar"], ...(admin ? [["settings", "House setup"]] : [])];
     if (this.light) {
       for (const [id, label] of tabList) {
         tabs.append(el("button", {
           role: "tab", "aria-selected": String(this.tab === id),
-          ...(id === "settings" ? { "aria-label": "Settings", title: "Settings", class: "gear" } : {}),
+          ...(id === "settings" ? { class: "setup" } : {}),
           onclick: () => {
             if (id === this.tab) return;
             this.stopShowing();
             this.tab = id;
             this.build();
           },
-        }, label));
+        }, id === "settings" ? svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: "M3 11.5L12 4l9 7.5M5.5 9.5V20h13V9.5M10 20v-5.5h4V20" })) : null, label));
       }
     }
     this.shadowRoot.replaceChildren(
@@ -1330,19 +1474,24 @@ class EavesPanel extends EavesBase {
     this.effects = el("div", { class: "chips" });
     this.effectNote = el("p", { class: "muted under-chips" });
     const admin = this._hass.user?.is_admin;
-    this.scopeNote = el("div", { class: "row scopenote" });
+    this.scopeBar = fadeEnds(el("div", { class: "strip choice", role: "group", "aria-label": "What to change" }));
+    this.animations = el("div", { class: "animations" });
+    this.wholeOnly = el("div", { class: "row wholeonly", role: "status" },
+      el("span", { class: "grow" }, "Effects can only be applied to the whole house."),
+      el("button", { class: "main", onclick: () => this.setScope(null) }, "Change the whole house"));
+    this.effectBox = el("div", {},
+      el("div", { class: "row" }, el("div", { class: "grow" }, this.search)),
+      this.tabs, this.effects, this.effectNote);
     const panes = {
       color: el("div", { class: "colors" }, this.wheel.root,
         el("div", {}, this.swatchBox = el("div"),
           this.darken = el("button", { class: "darken", onclick: () => this.paint({ type: "off" }) }))),
-      scope: this.scopeBox,
-      effects: el("div", { class: "effects" },
-        el("div", { class: "row" }, el("div", { class: "grow" }, this.search),
-          admin ? el("button", { onclick: () => this.editEffect() }, "Make your own") : null),
-        this.tabs, this.effects, this.effectNote),
+      animations: el("div", {},
+        this.animations),
+      effects: el("div", { class: "effects" }, this.wholeOnly, this.effectBox),
     };
     this.paneTabs = el("div", { class: "panetabs", role: "tablist", "aria-label": "What to set" });
-    for (const [id, label] of [["color", "Color"], ["scope", "What to change"], ["effects", "Effects"]]) {
+    for (const [id, label] of [["color", "Color"], ["animations", "Animations"], ["effects", "Effects"]]) {
       this.paneTabs.append(el("button", {
         role: "tab", id: `tab-${id}`, "aria-controls": `pane-${id}`, onclick: () => this.openPane(id),
         onkeydown: (ev) => {
@@ -1362,7 +1511,9 @@ class EavesPanel extends EavesBase {
         this.view.box,
         el("div", { class: "row bar", "aria-live": "polite" }, this.status, this.cancel, this.go)),
       el("section", {}, this.basics()),
-      el("section", { class: "tabbed" }, this.paneTabs, el("div", { class: "pane" }, this.scopeNote, ...Object.values(panes))),
+      el("section", { class: "tabbed" },
+        el("div", { class: "scopebar" }, el("div", { class: "muted" }, "What to change"), this.scopeBar, this.scopeBox),
+        this.paneTabs, el("div", { class: "pane" }, ...Object.values(panes))),
     );
     this.openPane(this.pane ?? "color");
     this.wheel.onset = () => this.listSwatches();
@@ -1380,21 +1531,7 @@ class EavesPanel extends EavesBase {
       tab.setAttribute("aria-selected", String(key === id));
       tab.tabIndex = key === id ? 0 : -1;
     }
-    this.noteScope();
     this.fitStage();
-  }
-
-  /** Above the colors and effects: what they change, unless that is the whole house. */
-  noteScope() {
-    const { scope } = this;
-    this.scopeNote.hidden = !scope || this.pane === "scope";
-    if (this.scopeNote.hidden) return;
-    const count = scope.bulbs?.size;
-    const name = scope.ref ? this.parts.find((p) => p.ref === scope.ref)?.name
-      : count ? `${count} picked ${count === 1 ? "bulb" : "bulbs"}` : null;
-    this.scopeNote.replaceChildren(
-      el("span", { class: "grow" }, ...(name ? ["Changes only ", el("strong", {}, name)] : ["No bulbs picked yet. Tap some in the picture."])),
-      el("button", { onclick: () => this.setScope(null) }, "Whole house"));
   }
 
   /** The saved colors: [name, hex]. */
@@ -1476,39 +1613,45 @@ class EavesPanel extends EavesBase {
     const admin = this._hass.user?.is_admin;
     const { scope } = this;
     const parts = this.parts.filter((p) => p.bulbs.length);
-    const chip = (label, on, onclick) => el("button", { "aria-pressed": String(on), onclick }, label);
     const picking = scope?.bulbs;
-    // Pieces and groups can be taken out of the row. They stay part of the house, and tapping one
+    const chip = (label, on, onclick) => el("button", { "aria-pressed": String(on), onclick }, label);
+    // Pieces and groups can be taken out of the bar. They stay part of the house, and tapping one
     // in the picture still picks it.
     const { hidden_parts: hidden } = this.light;
-    const removed = parts.filter((p) => hidden.includes(p.ref));
     const listed = parts.filter((p) => !hidden.includes(p.ref) || p.ref === scope?.ref);
-    const keep = async (list, next) => {
+    const keep = async (list) => {
       try {
         await this.ask("save_hidden_parts", { entry_id: this.light.entry_id, hidden: list });
         this.light.hidden_parts = list;
-        if (!list.length) this.showRemoved = false;
-        this.setScope(next);
       } catch (err) {
         this.say(err.message);
       }
+      this.drawScope();
     };
     this.view.root.classList.toggle("picking", Boolean(picking));
     this.view.setPicked(this.chosen);
+    const scroll = this.scopeBar.scrollLeft;
+    this.scopeBar.replaceChildren(...[
+      chip("Whole house", !scope, () => this.setScope(null)),
+      ...listed.map((p) => chip(p.name, scope?.ref === p.ref, () => this.setScope({ ref: p.ref }))),
+      chip("Pick bulbs", Boolean(picking), () => this.setScope({ bulbs: new Set(this.chosen ?? []) })),
+      admin && parts.length ? el("button", {
+        "aria-expanded": String(Boolean(this.editingBar)), "aria-label": "Choose what is in this bar", title: "Choose what is in this bar",
+        onclick: () => { this.editingBar = !this.editingBar; this.drawScope(); },
+      }, "✎") : null,
+    ].filter(Boolean));
+    this.scopeBar.scrollLeft = scroll;
+    const key = scope?.ref ?? (picking ? "bulbs" : "");
+    if (key !== this.scopeKey) { // also when it was picked in the picture
+      this.scopeKey = key;
+      this.scopeBar.querySelector("[aria-pressed=true]")?.scrollIntoView({ block: "nearest", inline: "center" });
+    }
     this.scopeBox.replaceChildren(...[
-      el("div", { class: "chips choice" },
-        chip("Whole house", !scope, () => this.setScope(null)),
-        ...listed.map((p) => chip(p.name, scope?.ref === p.ref, () => this.setScope({ ref: p.ref }))),
-        chip("Pick bulbs", Boolean(picking), () => this.setScope({ bulbs: new Set(this.chosen ?? []) })),
-        admin && removed.length ? el("button", {
-          class: "new", "aria-expanded": String(Boolean(this.showRemoved)),
-          onclick: () => { this.showRemoved = !this.showRemoved; this.drawScope(); },
-        }, `${removed.length} removed`) : null),
-      admin && this.showRemoved && removed.length ? el("div", { class: "row part" }, el("span", { class: "muted" }, "Put back:"),
-        ...removed.map((p) => el("button", { class: "new", onclick: () => keep(hidden.filter((ref) => ref !== p.ref), scope) }, p.name))) : null,
-      admin && scope?.ref ? el("div", { class: "part" }, hidden.includes(scope.ref)
-        ? el("button", { class: "new", onclick: () => keep(hidden.filter((ref) => ref !== scope.ref), scope) }, "Put back in this row")
-        : el("button", { class: "new", onclick: () => keep([...hidden, scope.ref], null) }, "Remove from this row")) : null,
+      admin && this.editingBar ? el("div", { class: "part" },
+        el("p", { class: "muted" }, "Tap a part to add it to the bar or take it out. It stays part of your house."),
+        el("div", { class: "chips choice" }, ...parts.map((p) => chip(p.name, !hidden.includes(p.ref),
+          () => keep(hidden.includes(p.ref) ? hidden.filter((ref) => ref !== p.ref) : [...hidden, p.ref]))),
+        el("button", { class: "new", onclick: () => { this.editingBar = false; this.drawScope(); } }, "Done"))) : null,
       picking ? el("div", { class: "row part" },
         el("label", { class: "field" }, "Bulbs", el("input", {
           type: "text", class: "ranges", value: rangesText(picking), placeholder: "1-8, 12", inputMode: "text",
@@ -1516,15 +1659,17 @@ class EavesPanel extends EavesBase {
         })),
         el("button", { disabled: !picking.size, onclick: () => this.setScope({ bulbs: new Set() }) }, "Clear"),
         admin ? el("button", { disabled: !picking.size, onclick: () => this.editGroup({ bulbs: this.chosen }) }, "Save as a group") : null) : null,
-      el("p", { class: "muted under-chips" }, picking
-        ? "Tap bulbs in the picture to add or remove them, or drag along them. Then pick a color or an effect."
-        : "You can also tap a part of the house in the picture. Colors and effects then change only that part."),
+      picking ? el("p", { class: "muted under-chips" }, "Tap bulbs in the picture to add or remove them, or drag along them.") : null,
     ].filter(Boolean));
+    // Govee's scenes play on the whole house only.
+    this.paneTabs.querySelector("#tab-effects").classList.toggle("cannot", Boolean(scope));
+    this.wholeOnly.hidden = !scope;
+    this.effectBox.hidden = Boolean(scope);
     const name = scope?.ref ? parts.find((p) => p.ref === scope.ref)?.name : null;
-    this.noteScope();
     this.darken.hidden = !scope;
     this.darken.textContent = name ? `Turn off ${name}` : "Turn off these bulbs";
     this.update();
+    this.fitStage(); // the picture is larger while picking bulbs
   }
 
   async paint(look) {
@@ -1555,11 +1700,21 @@ class EavesPanel extends EavesBase {
     const own = this._hass.user?.is_admin && this.light.own.find((e) => e.name === name);
     return el("span", { class: `chip${playing || this.picked === name ? " on" : ""}` },
       el("button", { class: "name", "aria-pressed": String(playing), onclick: () => this.pick(name) }, name),
-      own ? el("button", { class: "star", "aria-label": `Change ${name}`, title: "Change", onclick: () => this.editEffect(own) }, "✎") : null,
+      own ? el("button", { class: "star", "aria-label": `Change ${name}`, title: "Change", onclick: () => (own.kind === "timeline" ? this.editTimed(own) : this.editEffect(own)) }, "✎") : null,
       el("button", {
         class: "star", "aria-pressed": String(starred), "aria-label": `Favorite ${name}`,
         onclick: () => this.star(name),
       }, starred ? "★" : "☆"));
+  }
+
+  /** Save a change to the own animations, and take it over without loading everything again. */
+  async keepOwn(request, done) {
+    const { light } = this;
+    Object.assign(light, await request());
+    const own = light.own.map((e) => e.name);
+    done();
+    light.animations = [...light.animations.filter((n) => !own.includes(n)), ...light.own.map((e) => e.name)];
+    this.plan = null;
   }
 
   /** Make an own effect or change one, with a picture of it that moves along. */
@@ -1637,7 +1792,7 @@ class EavesPanel extends EavesBase {
     const listKinds = () => kindBox.replaceChildren(choice("Movement", Object.entries(KINDS).map(([id, k]) => [id, k.label]), effect.kind,
       (id) => { effect.kind = id; listSettings(); draw(); }));
 
-    const unnamed = el("p", { class: "problem", role: "alert", hidden: true }, "Give the effect a name.");
+    const unnamed = el("p", { class: "problem", role: "alert", hidden: true }, "Give the animation a name.");
     const name = el("input", {
       type: "text", maxLength: 60, value: effect.name, "aria-label": "Name", "aria-required": "true", placeholder: "Name, for example: Team colors",
       oninput: () => needName(false),
@@ -1652,12 +1807,7 @@ class EavesPanel extends EavesBase {
     const finish = async (request, done) => {
       save.disabled = true;
       try {
-        Object.assign(light, await request());
-        // What the page knows, without loading everything again.
-        const own = light.own.map((e) => e.name);
-        done();
-        light.animations = [...light.animations.filter((n) => !own.includes(n)), ...light.own.map((e) => e.name)];
-        this.plan = null;
+        await this.keepOwn(request, done);
         dialog.close();
         this.build();
       } catch (err) {
@@ -1692,7 +1842,7 @@ class EavesPanel extends EavesBase {
         if (!dialog.isConnected && this.nowPlaying() !== effect.name) this.pick(effect.name);
       },
     },
-    el("h2", {}, given ? "Change effect" : "New effect"), name, unnamed,
+    el("h2", {}, given ? "Change basic animation" : "New basic animation"), name, unnamed,
     el("div", { class: "part effect-view" }, view.box),
     given ? null : el("h3", {}, "Start from"),
     given ? null : el("div", { class: "chips" }, ...Object.entries(STARTS).map(([label, start]) => el("button", {
@@ -1727,7 +1877,7 @@ class EavesPanel extends EavesBase {
       }, "Delete") : null,
       el("span", { class: "grow" }),
       el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
-    const dialog = this.openDialog("Effect", () => { clearTimeout(wait); player.stop(); }, form);
+    const dialog = this.openDialog("Animation", () => { clearTimeout(wait); player.stop(); }, form);
     pickColor(0);
     listKinds();
     listSettings();
@@ -1737,10 +1887,9 @@ class EavesPanel extends EavesBase {
   listEffects() {
     const admin = this._hass.user?.is_admin;
     const find = this.search.value.trim().toLowerCase();
-    const all = this.effectTabs(!this.scope);
-    // Only animations work on a part of the house: few enough to show without tabs.
-    const tabs = this.scope ? [] : all.filter((t) => !this.light.hidden_tabs.includes(t.id) && (t.effects.length || t.group));
-    this.tabs.hidden = Boolean(this.scope);
+    const all = this.effectTabs();
+    this.listAnimations();
+    const tabs = all.filter((t) => !HOME_ELSEWHERE.includes(t.id) && !this.light.hidden_tabs.includes(t.id) && (t.effects.length || t.group));
     // A search looks everywhere, whichever tab is open.
     const open = find ? null : tabs.find((t) => t.id === this.effectTab) ?? tabs[0];
     const shown = open ? open.effects
@@ -1767,10 +1916,27 @@ class EavesPanel extends EavesBase {
     const notes = [];
     if (find && !shown.length) notes.push("Nothing matches.");
     if (open?.group && !shown.length) notes.push("This group is still empty.");
-    if (this.scope) notes.push("Govee scenes always cover the whole house. Pick Whole house to use them.");
-    else if (!this.light.scenes.length) notes.push("The scene list hasn't been downloaded yet. Reload this page in a minute.");
+    if (!this.light.scenes.length) notes.push("The scene list hasn't been downloaded yet. Reload this page in a minute.");
     this.effectNote.textContent = notes.join(" ");
     this.effectNote.hidden = !notes.length;
+  }
+
+  /** What is played from here, bulb by bulb, so it also works on a part of the house. */
+  listAnimations() {
+    const { own } = this.light;
+    const names = own.map((e) => e.name);
+    const timed = own.filter((e) => e.kind === "timeline").map((e) => e.name);
+    const basic = [...names.filter((n) => !timed.includes(n)), ...this.light.animations.filter((n) => !names.includes(n))];
+    const admin = this._hass.user?.is_admin;
+    const section = (title, list, make, about) => [
+      el("div", { class: "row" }, el("h3", { class: "grow" }, title), admin ? el("button", { "aria-label": `Make your own ${title.toLowerCase()} animation`, onclick: make }, "Make your own") : null),
+      about ? el("p", { class: "muted" }, about) : null,
+      el("div", { class: "chips" }, ...list.map((n) => this.chip(n))),
+    ];
+    this.animations.replaceChildren(...[
+      ...section("Basic", basic, () => this.editEffect()),
+      ...section("Advanced", timed, () => this.editTimed(), timed.length ? null : "Set what every bulb does and exactly when, step by step."),
+    ].filter(Boolean));
   }
 
   /** A group is deleted; any other tab is hidden and can be brought back. */
@@ -1796,6 +1962,308 @@ class EavesPanel extends EavesBase {
   async saveTabs(hidden) {
     await this.ask("save_tabs", { entry_id: this.light.entry_id, hidden });
     this.light.hidden_tabs = hidden;
+  }
+
+  /** Make a timed animation or change one: steps with their own length, in which any bulbs get
+   *  a color or a pattern. */
+  editTimed(given = null) {
+    const { light } = this;
+    const total = light.lights;
+    const everyBulb = Array.from({ length: total }, (_, i) => i + 1);
+    const plain = (color) => ({ seconds: 1, fade: 0, layers: [{ bulbs: everyBulb, look: { type: "color", rgb: color } }] });
+    const design = structuredClone(given ?? { id: newId(), name: "", kind: "timeline", end: "repeat", steps: [plain([255, 0, 0]), plain([255, 255, 255])] });
+    const tenths = (v) => Math.round(v * 10) / 10;
+    const clock = (v) => `${Math.floor(tenths(v) / 60)}:${(tenths(v) % 60).toFixed(1).padStart(4, "0")}`;
+    const length = () => tenths(design.steps.reduce((sum, step) => sum + step.seconds, 0));
+    const startOf = (index) => tenths(design.steps.slice(0, index).reduce((sum, step) => sum + step.seconds, 0));
+    let current = 0; // the step being changed
+    let chosen = new Set(everyBulb); // the bulbs being changed
+    let kind = "color";
+    let at = 0; // seconds
+    let timed = null;
+    let timer = null;
+
+    const view = new HouseView("Tap bulbs to pick them for this step");
+    view.setHouse(light.house);
+    view.root.classList.add("picking");
+    const player = new Player(view, (type, data) => this.ask(type, { entry_id: light.entry_id, ...data }));
+
+    // --- playing
+    const playing = () => timer !== null;
+    const draw = () => {
+      if (timed) view.setColors(timed.at(at, total));
+      view.setPicked(playing() ? [] : [...chosen]);
+      place.value = at;
+      placeText.textContent = `${clock(at)} / ${clock(length())}`;
+      const step = timed ? timed.stepAt(Math.round(at * 1000)) : current;
+      [...steps.children].forEach((node, i) => node.classList.toggle("playing", playing() && i === step));
+    };
+    const pause = () => {
+      clearInterval(timer);
+      timer = null;
+      play.textContent = "▶ Play";
+      draw();
+    };
+    const start = () => {
+      if (at >= length()) at = 0;
+      const begun = performance.now() - at * 1000;
+      play.textContent = "⏸ Pause";
+      timer = setInterval(() => {
+        const passed = (performance.now() - begun) / 1000;
+        at = design.end === "repeat" ? passed % length() : Math.min(passed, length());
+        if (design.end !== "repeat" && passed >= length()) pause();
+        else draw();
+      }, 50);
+      draw();
+    };
+    const play = el("button", { type: "button", onclick: () => (playing() ? pause() : start()) }, "▶ Play");
+    const place = el("input", {
+      type: "range", min: 0, step: 0.1, "aria-label": "Time",
+      oninput: () => {
+        const to = Number(place.value);
+        if (playing()) pause();
+        at = to;
+        const step = design.steps.findIndex((_, i) => startOf(i + 1) > at);
+        const now = step < 0 ? design.steps.length - 1 : step;
+        if (now !== current) { current = now; list(); }
+        draw();
+      },
+    });
+    const placeText = el("span", { class: "muted time" });
+
+    /** After any change: work out the picture again. The newest change wins. */
+    let turn = 0;
+    const changed = async () => {
+      const mine = ++turn;
+      const ready = await player.timed(structuredClone(design));
+      if (mine !== turn) return;
+      timed = ready;
+      place.max = length();
+      at = Math.min(at, length());
+      draw();
+    };
+    /** Look at a step as it is once it has faded in. */
+    const open = (index) => {
+      current = Math.max(0, Math.min(index, design.steps.length - 1));
+      if (playing()) pause();
+      const step = design.steps[current];
+      at = tenths(startOf(current) + Math.min(step.fade, step.seconds - 0.1));
+      list();
+      draw();
+    };
+
+    // --- the steps
+    const steps = fadeEnds(el("div", { class: "steps", role: "group", "aria-label": "Steps" }));
+    const stepBox = el("div");
+    const lookColors = (look) => (look.type === "pattern" ? look.design.colors.map(toHex) : look.type === "color" ? [toHex(look.rgb)] : ["000000"]);
+    const number = (label, value, props, onset) => el("label", { class: "field" }, label, el("input", {
+      type: "number", step: 0.1, value, "aria-label": `${label}, in seconds`, ...props,
+      onchange: (ev) => {
+        const v = Number(ev.target.value);
+        if (ev.target.value !== "" && Number.isFinite(v)) onset(tenths(Math.min(3600, Math.max(props.min, v))));
+        open(current);
+        changed();
+      },
+    }), "s");
+    const swap = (by) => {
+      const [step] = design.steps.splice(current, 1);
+      design.steps.splice(current + by, 0, step);
+      open(current + by);
+      changed();
+    };
+    /** Layers that can still be seen, with the bulbs on which they are. */
+    const visible = (layers) => {
+      const covered = new Set();
+      const found = [];
+      for (const layer of [...layers].reverse()) {
+        const bulbs = layer.bulbs.filter((b) => !covered.has(b));
+        for (const b of layer.bulbs) covered.add(b);
+        if (bulbs.length) found.unshift({ layer, bulbs });
+      }
+      return found;
+    };
+    const nameOf = (bulbs) => {
+      if (bulbs.length === total) return "Whole house";
+      const text = String([...bulbs].sort((a, b) => a - b));
+      const part = this.parts.find((p) => String(p.bulbs) === text);
+      return part?.name ?? `${bulbs.length === 1 ? "Bulb" : "Bulbs"} ${rangesText(bulbs)}`;
+    };
+    const lookName = (look) => {
+      if (look.type === "off") return "Off";
+      if (look.type === "pattern") return look.design.name;
+      const hex = toHex(look.rgb);
+      return SWATCHES.find(([, known]) => known === hex)?.[0] ?? `#${hex}`;
+    };
+    /** Give the picked bulbs a look in this step; the others keep theirs. */
+    const apply = (look, bulbs = chosen) => {
+      if (!bulbs.size) return fail("Pick some bulbs first.");
+      fail("");
+      const step = design.steps[current];
+      const same = (other) => look.type === "color" && other.type === "color" && toHex(other.rgb) === toHex(look.rgb);
+      let mine = [...bulbs];
+      const rest = [];
+      for (const layer of step.layers) {
+        // A pattern keeps its full length and runs on behind what covers it.
+        if (layer.look.type === "pattern") rest.push(layer);
+        else if (same(layer.look)) mine.push(...layer.bulbs);
+        else rest.push({ ...layer, bulbs: layer.bulbs.filter((b) => !bulbs.has(b)) });
+      }
+      mine = [...new Set(mine)].sort((a, b) => a - b);
+      const kept = rest.filter((layer) => layer.bulbs.length);
+      const hides = look.type !== "off" || kept.some((layer) => layer.look.type === "pattern" && layer.bulbs.some((b) => bulbs.has(b)));
+      step.layers = visible(hides ? [...kept, { bulbs: mine, look }] : kept).map(({ layer }) => layer);
+      if (playing()) pause();
+      at = Math.max(at, tenths(startOf(current) + Math.min(step.fade, step.seconds - 0.1)));
+      list();
+      return changed();
+    };
+    const list = () => {
+      const scroll = steps.scrollLeft;
+      steps.replaceChildren(...design.steps.map((step, i) => {
+        const colors = [...new Set(visible(step.layers).flatMap(({ layer }) => lookColors(layer.look)))].slice(0, 6);
+        const node = sample(colors.length ? colors : ["000000"]);
+        return el("button", {
+          type: "button", "aria-pressed": String(i === current), "aria-label": `Step ${i + 1}, ${step.seconds} seconds`,
+          style: `flex-grow:${step.seconds}`, onclick: () => open(i),
+        }, node, el("span", {}, `${i + 1}`), el("span", { class: "muted" }, `${step.seconds} s`));
+      }));
+      steps.scrollLeft = scroll;
+      steps.children[current].scrollIntoView({ block: "nearest", inline: "nearest" });
+      const step = design.steps[current];
+      stepBox.replaceChildren(...[
+        el("h3", {}, `Step ${current + 1}: ${clock(startOf(current))} to ${clock(startOf(current + 1))}`),
+        el("div", { class: "row" },
+          current ? number("Starts at", startOf(current), { min: tenths(startOf(current - 1) + 0.1) }, (v) => { design.steps[current - 1].seconds = tenths(v - startOf(current - 1)); }) : null,
+          number("Lasts", step.seconds, { min: 0.1 }, (v) => { step.seconds = v; step.fade = Math.min(step.fade, v); }),
+          number("Fades in over", step.fade, { min: 0 }, (v) => { step.fade = Math.min(v, step.seconds); })),
+        el("div", { class: "row part" },
+          el("button", {
+            type: "button", disabled: design.steps.length >= 200,
+            onclick: () => { design.steps.splice(current + 1, 0, structuredClone(step)); open(current + 1); changed(); },
+          }, "+ Add step"),
+          design.steps.length > 1 ? el("button", { type: "button", "aria-label": "Move this step earlier", disabled: !current, onclick: () => swap(-1) }, "←") : null,
+          design.steps.length > 1 ? el("button", { type: "button", "aria-label": "Move this step later", disabled: current === design.steps.length - 1, onclick: () => swap(1) }, "→") : null,
+          design.steps.length > 1 ? el("button", { type: "button", onclick: () => { design.steps.splice(current, 1); open(current); changed(); } }, "Delete step") : null),
+        el("h3", {}, "In this step"),
+        el("ul", { class: "list" }, ...visible(step.layers).map(({ layer, bulbs }) => el("li", {}, sample(lookColors(layer.look)),
+          el("button", {
+            type: "button", class: "grow pickrow", title: "Pick these bulbs", onclick: () => { kind = layer.look.type === "pattern" ? "pattern" : "color"; pick(bulbs); listLooks(); },
+          }, el("strong", {}, nameOf(bulbs)), el("div", { class: "muted" }, lookName(layer.look))),
+          layer.look.type === "off" ? null : el("button", { type: "button", "aria-label": `Turn off ${nameOf(bulbs)}`, onclick: () => apply({ type: "off" }, new Set(bulbs)) }, "✕")))),
+        step.layers.length ? null : el("p", { class: "muted" }, "Everything is off."),
+      ].filter(Boolean));
+    };
+
+    // --- what to change in a step
+    const bar = fadeEnds(el("div", { class: "strip choice", role: "group", "aria-label": "Bulbs to change" }));
+    const ranges = el("input", {
+      type: "text", class: "ranges", placeholder: "1-8, 12", "aria-label": "Bulbs",
+      onchange: () => pick(parseRanges(ranges.value, total)),
+    });
+    const pick = (bulbs) => {
+      chosen = new Set(bulbs);
+      if (playing()) pause();
+      const text = String([...chosen].sort((a, b) => a - b));
+      ranges.value = rangesText(chosen);
+      for (const node of bar.children) node.setAttribute("aria-pressed", String(node.dataset.bulbs === text));
+      const under = chosen.size && design.steps[current].layers.findLast((l) => l.look.type === "color" && l.bulbs.includes([...chosen][0]));
+      if (under) wheel.set(...toHs(under.look.rgb));
+      draw();
+    };
+    for (const [label, bulbs] of [["Whole house", everyBulb], ...this.parts.filter((p) => p.bulbs.length).map((p) => [p.name, p.bulbs])]) {
+      const button = el("button", { type: "button", onclick: () => pick(bulbs) }, label);
+      button.dataset.bulbs = String(bulbs);
+      bar.append(button);
+    }
+    let adding = true;
+    view.onBulb((bulb, isFirst) => {
+      // The first tap starts a selection of its own, instead of taking one bulb out of all.
+      const next = chosen.size === total && isFirst ? new Set() : new Set(chosen);
+      if (isFirst) adding = !next.has(bulb);
+      next[adding ? "add" : "delete"](bulb);
+      pick(next);
+    });
+    const wheel = new ColorWheel((color) => apply({ type: "color", rgb: color }));
+    const lookBox = el("div");
+    const patterns = [
+      ...light.own.filter((e) => e.kind !== "timeline"),
+      ...Object.entries(BUILT_IN).map(([label, more]) => ({ id: "built-in", name: label, width: 3, gap: 0, speed: 5, direction: "forward", soft: false, sparkle: 0, ...more })),
+    ];
+    const listLooks = () => lookBox.replaceChildren(
+      choice("What they do", [["color", "Color"], ["pattern", "Pattern"], ["off", "Off"]], kind, (id) => {
+        kind = id;
+        if (id === "off") apply({ type: "off" });
+        listLooks();
+      }),
+      kind === "color" ? el("div", { class: "colors small" }, wheel.root,
+        this.swatchGrid((hex) => { wheel.set(...toHs(rgb(hex))); apply({ type: "color", rgb: rgb(hex) }); }))
+        : kind === "pattern" ? el("div", { class: "part" },
+          el("div", { class: "chips" }, ...patterns.map((pattern) => el("button", { type: "button", onclick: () => apply({ type: "pattern", design: structuredClone(pattern) }) }, pattern.name))),
+          el("p", { class: "muted under-chips" }, "These are your basic animations. The step gets a copy, so changing one later doesn't change this step."))
+          : el("p", { class: "muted under-chips" }, "The picked bulbs are off in this step."));
+
+    // --- saving
+    const problem = el("p", { class: "problem", role: "alert", hidden: true });
+    const fail = (text) => { problem.textContent = text; problem.hidden = !text; };
+    const name = el("input", {
+      type: "text", maxLength: 60, value: design.name, "aria-label": "Name", "aria-required": "true", placeholder: "Name, for example: Porch show",
+      oninput: () => name.setAttribute("aria-invalid", "false"),
+    });
+    const save = el("button", { class: "main" }, "Save");
+    const finish = async (request, done) => {
+      save.disabled = true;
+      try {
+        await this.keepOwn(request, done);
+        dialog.close();
+        this.build();
+      } catch (err) {
+        fail(err.message);
+      }
+      save.disabled = false;
+    };
+    const form = el("form", {
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        design.name = name.value.trim();
+        if (!design.name) {
+          name.setAttribute("aria-invalid", "true");
+          fail("Give the animation a name.");
+          name.focus({ preventScroll: true });
+          dialog.scrollTop = 0;
+          return;
+        }
+        await finish(() => this.ask("save_effect", { entry_id: light.entry_id, effect: design }), () => {
+          light.own = given ? light.own.map((e) => (e.id === design.id ? design : e)) : [...light.own, design];
+        });
+        if (!dialog.isConnected && this.nowPlaying() !== design.name) this.pick(design.name);
+      },
+    },
+    el("h2", {}, given ? "Change advanced animation" : "New advanced animation"), name,
+    el("div", { class: "part effect-view" }, view.box,
+      el("div", { class: "row transport" }, play, el("div", { class: "grow" }, place), placeText)),
+    steps, stepBox,
+    el("h3", {}, "Change bulbs in this step"),
+    el("p", { class: "muted" }, "Pick a part, tap bulbs in the picture, or type their numbers. Then choose what they do."),
+    bar, el("div", { class: "part" }, el("label", { class: "field" }, "Bulbs", ranges)), el("div", { class: "part" }, lookBox),
+    el("h3", {}, "After the last step"),
+    choice("After the last step", [["repeat", "Repeat"], ["hold", "Stay on the last step"], ["off", "Go dark"]], design.end, (id) => { design.end = id; changed(); }),
+    problem,
+    el("div", { class: "row actions" },
+      given ? el("button", {
+        type: "button",
+        onclick: () => finish(() => this.ask("delete_effect", { entry_id: light.entry_id, effect_id: design.id }), () => {
+          light.own = light.own.filter((e) => e.id !== design.id);
+          this.picked = null;
+        }),
+      }, "Delete") : null,
+      el("span", { class: "grow" }),
+      el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
+    const dialog = this.openDialog("Advanced animation", () => { clearInterval(timer); player.stop(); }, form);
+    dialog.classList.add("wide");
+    listLooks();
+    open(0);
+    pick(everyBulb);
+    changed();
   }
 
   /** Put effects together under a name of your own. */
@@ -1836,7 +2304,7 @@ class EavesPanel extends EavesBase {
       save.disabled = false;
     };
     const rest = light.collections.filter((c) => c.id !== group.id);
-    const removed = given ? [] : this.effectTabs().filter((t) => light.hidden_tabs.includes(t.id) && t.effects.length);
+    const removed = given ? [] : this.effectTabs().filter((t) => !HOME_ELSEWHERE.includes(t.id) && light.hidden_tabs.includes(t.id) && t.effects.length);
     const bringBack = async (tab) => {
       try {
         await this.saveTabs(light.hidden_tabs.filter((id) => id !== tab.id));
@@ -1940,7 +2408,7 @@ class EavesPanel extends EavesBase {
       line(this.picked, "This scene can't be drawn. The picture still shows your lights now.");
     } else {
       line(`Now: ${this.nowPlaying()}`, this.live?.scene
-        ? (this.scope ? "A Govee scene stops when you change a part, and the rest goes dark." : about) : "");
+        ? (this.scope ? "A Govee effect stops when you change a part, and the rest goes dark." : about) : "");
     }
   }
 
@@ -2111,7 +2579,8 @@ class EavesPanel extends EavesBase {
 
   grabPiece(ev) {
     if (ev.button || this.drag) return Boolean(this.drag);
-    const hit = this.view.pieceAt(ev);
+    const push = this.view.onArrow(ev);
+    const hit = push ? { index: this.chosenIndex } : this.view.pieceAt(ev);
     if (!hit) {
       this.chosenId = null;
       this.view.setChosen(-1);
@@ -2133,7 +2602,9 @@ class EavesPanel extends EavesBase {
       drag.moving = true;
       this.view.hold = true;
       const to = this.view.pointer(e);
-      this.movePiece(drag, this.view.moveBy([to[0] - from[0], to[1] - from[1]], this.draft.from_right));
+      const by = [to[0] - from[0], to[1] - from[1]];
+      if (push) this.movePiece(drag, this.view.pushBy(by, this.draft.from_right), "push");
+      else this.movePiece(drag, this.view.moveBy(by, this.draft.from_right));
     };
     const finish = (e) => {
       if (e.pointerId !== ev.pointerId) return;
@@ -2149,14 +2620,15 @@ class EavesPanel extends EavesBase {
   }
 
   /** Along a straight run a piece slides, taking bulbs from one side for the other. Pulled away
-   *  from it, it comes loose and everything else stays where it is. */
-  movePiece({ index, base }, by) {
+   *  from it, it comes loose and everything else stays where it is. `how` is "push" with the
+   *  arrows and "step" with the buttons, which go exactly as far as they say. */
+  movePiece({ index, base }, by, how = "drag") {
     const pieces = structuredClone(base);
     this.draft.pieces = pieces;
     const piece = pieces[index];
     const [before, after] = [pieces[index - 1], pieces[index + 1]];
     const run = (p) => p?.type === "straight" && !p.dark;
-    if (!piece.at && run(before) && run(after) && !after.at && Math.abs(by.up) < 4) {
+    if (how === "drag" && !piece.at && run(before) && run(after) && !after.at && Math.abs(by.up) < 4) {
       const { heading } = (this.solid ? layout3d : layout)(this.draft).starts[index];
       const h = (heading * Math.PI) / 180;
       const steps = Math.max(-before.bulbs, Math.min(after.bulbs, Math.round(by.right * Math.cos(h) + by.back * Math.sin(h))));
@@ -2169,7 +2641,8 @@ class EavesPanel extends EavesBase {
       for (const key of ["right", "up", "back"]) start[key] += by[key];
       piece.at = start;
       if (stay) pieces[next].at = stay;
-      this.snap(index);
+      if (how === "push") this.snapDepth(index, by);
+      else if (how === "drag") this.snap(index);
       for (const p of [piece, pieces[next]]) {
         if (p?.at) for (const key of ["right", "up", "back"]) p.at[key] = Math.round(p.at[key] * 100) / 100;
       }
@@ -2195,12 +2668,64 @@ class EavesPanel extends EavesBase {
       keys.forEach((key, i) => { at[key] += best.by[i]; });
       return;
     }
+    if (this.solid && this.snapSeen(index)) return;
     const middle = ([s, e], key) => (s[key] + e[key]) / 2;
     const mine = [starts[index], ends[index]];
     for (const key of keys) {
       const found = others.map((other) => middle(other, key) - middle(mine, key)).sort((a, b) => Math.abs(a) - Math.abs(b))[0];
       if (Math.abs(found) < near * 0.7) at[key] += found;
     }
+  }
+
+  /** Every end and top of the pieces, as [right, up, back]. */
+  corners() {
+    const side = this.draft.from_right ? -1 : 1;
+    return layout3d(this.draft).runs.map((run) => (run.length > 1 ? run.map(([x, y, z]) => [side * x, y, -z]) : []));
+  }
+
+  /** An end that touches another piece in the picture goes to that piece, also when it is further
+   *  back or nearer. */
+  snapSeen(index) {
+    const { at } = this.draft.pieces[index];
+    const side = this.draft.from_right ? -1 : 1;
+    const seen = ([right, up, back]) => this.view.project([side * right, up, -back]);
+    const corners = this.corners();
+    const mine = corners[index];
+    const reach = Math.max(1.2, this.view.root.viewBox.baseVal.width / 40);
+    let best = null;
+    for (const from of [mine[0], mine[mine.length - 1]]) {
+      const [x, y] = seen(from);
+      for (const to of corners.filter((_, i) => i !== index).flat()) {
+        const [tx, ty] = seen(to);
+        const size = Math.hypot(tx - x, ty - y);
+        if (size > reach) continue;
+        // Of two that look the same, the one that is really closer.
+        const score = size + Math.hypot(...to.map((v, i) => v - from[i])) * 0.02;
+        if (score < (best?.score ?? Infinity)) best = { score, by: to.map((v, i) => v - from[i]) };
+      }
+    }
+    if (!best) return false;
+    ["right", "up", "back"].forEach((key, i) => { at[key] += best.by[i]; });
+    return true;
+  }
+
+  /** While pushing back or pulling forward, stop where another piece begins, ends or has its top. */
+  snapDepth(index, by) {
+    const { at } = this.draft.pieces[index];
+    const [key, k] = Math.abs(by.back) >= Math.abs(by.right) ? ["back", 2] : ["right", 0];
+    const corners = this.corners();
+    const mine = corners[index];
+    const near = Math.max(0.8, this.view.root.viewBox.baseVal.width / 80);
+    const gaps = corners.filter((_, i) => i !== index).flat().flatMap((to) => [mine[0], mine[mine.length - 1]].map((from) => to[k] - from[k]));
+    const best = gaps.sort((a, b) => Math.abs(a) - Math.abs(b))[0];
+    if (Math.abs(best) < near) at[key] += best;
+  }
+
+  /** One bulb spacing further from the street, or closer to it. */
+  stepBack(by) {
+    const index = this.chosenIndex;
+    this.movePiece({ index, base: this.draft.pieces }, { right: 0, up: 0, back: by }, "step");
+    this.setPieces(this.draft.pieces);
   }
 
   paletteChip(type) {
@@ -2335,7 +2860,8 @@ class EavesPanel extends EavesBase {
   drawDetail() {
     const piece = this.draft.pieces[this.chosenIndex];
     if (!piece) {
-      this.detail.replaceChildren(el("p", { class: "muted last" }, "Tap a piece to change it. Drag it to move it."));
+      this.detail.replaceChildren(el("p", { class: "muted last" }, this.solid ? "Tap a piece to change it. Drag it to move it, and drag its arrows to move it behind or in front of others."
+        : "Tap a piece to change it. Drag it to move it."));
       return;
     }
     const info = PIECES[piece.type];
@@ -2355,6 +2881,9 @@ class EavesPanel extends EavesBase {
       info.bulbs ? el("label", { class: "row check" }, el("input", {
         type: "checkbox", checked: !piece.dark, onchange: (ev) => this.setLit(piece, ev.target.checked),
       }), "Lights") : null,
+      this.solid && info.bulbs ? el("span", { class: "row" },
+        el("button", { "aria-label": "Closer to the street", title: "Closer to the street", onclick: () => this.stepBack(-1) }, "Forward"),
+        el("button", { "aria-label": "Further from the street", title: "Further from the street", onclick: () => this.stepBack(1) }, "Back")) : null,
       el("button", { disabled: this.draft.pieces.length === 1, onclick: () => this.removePiece(piece) }, "Remove"),
     ].filter(Boolean));
   }
@@ -2724,22 +3253,38 @@ class EavesPanel extends EavesBase {
   }
 
   /** "Every day · Dec 1 – Jan 6 · sunset to 11:00 PM" */
+  /** "starts at sunset or 60 min before the game, whichever is first" */
+  spanText({ hours }, { before, after, begin, finish }, thing) {
+    const at = (m) => (m.type === "time" || !m.offset ? `at ${this.moment(m)}` : this.moment(m));
+    const near = (minutes, word, zero) => (minutes ? `${minutes} min ${word} the ${thing}` : `when the ${thing} ${zero}`);
+    return `starts ${at(hours.start)} or ${near(before, "before", "starts")}, whichever is ${begin}, and stops ${at(hours.end)} or ${near(after, "after", "ends")}, whichever is ${finish}`;
+  }
+
   when(rule) {
     const parts = [];
     if (rule.event) {
       const { calendar, text, when, before, after } = rule.event;
-      if (!this.light.links.events) parts.push("Not used: calendar events are turned off in Settings");
+      if (!this.light.links.events) parts.push("Not used: calendar events are turned off in House setup");
       parts.push(`${text ? `Events with “${text}”` : "Any event"} in ${this.calendars.find(([id]) => id === calendar)?.[1] ?? calendar}`);
       if (when === "event") {
         const extra = [before ? `from ${before} min before` : null, after ? `until ${after} min after` : null].filter(Boolean);
         parts.push(["while it lasts", ...extra].join(", "));
         return parts.join(" · ");
       }
+      if (when === "span") {
+        parts.push(this.spanText(rule, rule.event, "event"));
+        return parts.join(" · ");
+      }
+      if (when !== "day") {
+        parts.push(when === "before" ? `from ${before} min before it until it starts` : `for ${after} min after it ends`);
+        return parts.join(" · ");
+      }
     } else if (rule.game) {
       const { name, when, minutes } = rule.game;
       const upcoming = this.plan?.games?.[`${rule.game.league}/${rule.game.team}`];
       parts.push(name, {
-        day: "days with a game", before: `${minutes} min before a game`, during: "during a game", win: `${minutes} min after a win`,
+        day: "days with a game", before: `from ${minutes} min before a game until it starts`, during: "during a game, until the result is in", win: `for ${minutes} min after a win`,
+        span: when === "span" ? this.spanText(rule, rule.game, "game") : "",
       }[when]);
       if (rule.enabled) {
         parts.push(upcoming ? `next: ${upcoming.title}, ${this.longDay(upcoming.day).replace(/^To/, "to")}${upcoming.start ? ` at ${this.clock(upcoming.start)}` : ", time not known yet"}`
@@ -2794,11 +3339,19 @@ class EavesPanel extends EavesBase {
     const nextText = next ? `Next: ${next.name}, ${this.longDay(next.day).replace(/^To/, "to")} at ${this.clock(next.start)}.` : "";
     const rules = plan.rules.filter((r) => !r.date);
     if (!this.light) return;
+    const help = el("p", { class: "muted", hidden: !this.rulesHelp }, "What happens on normal days. Where rules overlap, the higher one wins: drag a rule by its dots to move it.");
+    const helpButton = el("button", {
+      class: "help", title: "About rules", "aria-label": "About rules", "aria-expanded": String(!help.hidden),
+      onclick: () => {
+        this.rulesHelp = help.hidden;
+        help.hidden = !help.hidden;
+        helpButton.setAttribute("aria-expanded", String(!help.hidden));
+      },
+    }, "?");
     this.calendarBox.replaceChildren(
       el("section", {},
         el("strong", {}, now ? `${now.name} until ${this.clock(now.end)}` : "Nothing scheduled right now"),
-        el("div", { class: "muted" }, nextText || (now ? "" : "Add a rule to switch your lights on by themselves.")),
-        el("p", { class: "muted last" }, "A color or scene you pick by hand stays until the calendar's next change.")),
+        el("div", { class: "muted" }, nextText || (now ? "" : "Add a rule to switch your lights on by themselves."))),
       el("section", {},
         el("div", { class: "row monthbar" },
           el("h2", { class: "grow" }, `${MONTHS[Number(month.slice(5)) - 1]} ${month.slice(0, 4)}`),
@@ -2810,10 +3363,11 @@ class EavesPanel extends EavesBase {
           ...cells),
         el("p", { class: "muted hint" }, admin ? "Tap a day to see it or change it. ✎ marks a changed day." : "Tap a day to see its hours.")),
       el("section", {},
-        el("div", { class: "row" }, el("h2", { class: "grow" }, "Rules"),
+        el("div", { class: "row" }, el("h2", {}, "Rules"), helpButton, el("span", { class: "grow" }),
           admin ? el("button", { onclick: () => this.addTeam() }, "Add a team") : null,
+          admin && !this.light.joined_to ? el("button", { onclick: () => this.addCalendar() }, "Add a calendar") : null,
           admin ? el("button", { class: "main", onclick: () => this.editRule() }, "Add a rule") : null),
-        el("p", { class: "muted" }, "What happens on normal days. Where rules overlap, the higher one wins: drag a rule by its dots to move it."),
+        help,
         rules.length ? el("ol", { class: "rules list" }, ...rules.map((rule) => this.ruleRow(rule))) : null,
         rules.length || !admin ? null : el("div", { class: "chips" },
           el("button", { onclick: () => this.editRule({ name: "Every night", hours: this.evening() }) }, "Every night, sunset to 11 PM"),
@@ -2860,6 +3414,50 @@ class EavesPanel extends EavesBase {
     }
   }
 
+  /** Every animation and scene by group, for a select. */
+  effectOptions(prefix = "") {
+    return this.effectTabs().filter((t) => t.effects.length)
+      .map((t) => el("optgroup", { label: t.name }, ...t.effects.map((n) => el("option", { value: prefix + n }, n))));
+  }
+
+  /** The moments of a game or an event, each with a look and its hours or minutes. Changes
+   *  `wanted` itself: a row's `look` stays null for the usual one, named in `usual`. */
+  momentRows(times, wanted, hours, usual = null) {
+    return el("div", { class: "moments" }, ...times.map(([id, label]) => {
+      const row = wanted[id];
+      const thing = usual ? "game" : "event";
+      const span = el("div", { class: "span" });
+      const showSpan = () => { if (id !== "day" && id !== "span") span.replaceChildren(...startStopRows(startStop(id, row.minutes, thing))); };
+      showSpan();
+      const wheel = new ColorWheel(async (color) => { row.look.rgb = color; });
+      const colors = el("div", { class: "colors small", hidden: true }, wheel.root,
+        this.swatchGrid((hex) => { row.look.rgb = rgb(hex); wheel.set(...toHs(row.look.rgb)); }));
+      const what = el("select", {
+        "aria-label": `What to show: ${label}`,
+        onchange: () => {
+          const [type, name] = [what.value.split(":")[0], what.value.slice(what.value.indexOf(":") + 1)];
+          row.look = type === "usual" ? null : { type, brightness: 100, ...(type === "effect" ? { effect: name } : type === "color" ? { rgb: row.look?.rgb ?? [255, 170, 80] } : {}) };
+          colors.hidden = type !== "color";
+          if (type === "color") wheel.set(...toHs(row.look.rgb));
+        },
+      }, ...(usual ? [["usual", usual[id]]] : []).concat([["color", "One color"], ["off", "Off"]]).map(([value, text]) => el("option", { value }, text)),
+      ...this.effectOptions("effect:"));
+      const more = el("div", { class: "momentmore", hidden: !row.on },
+        row.minutes ? el("label", { class: "field part" }, el("input", {
+          type: "number", min: 1, max: 720, value: row.minutes, "aria-label": `Minutes: ${label}`,
+          onchange: (ev) => { row.minutes = Math.max(1, Math.min(720, Math.round(Number(ev.target.value)) || 60)); ev.target.value = row.minutes; showSpan(); },
+        }), "minutes") : null,
+        id === "day" ? null : id === "span" ? this.spanFields(hours[id], row.ends, thing) : span,
+        el("div", { class: "part" }, what), colors,
+        row.hours ? el("p", { class: "muted under-chips" }, row.hours) : null,
+        id === "day" || (row.hours && id !== "span") ? this.hourFields(hours[id]) : null);
+      if (!usual) what.dispatchEvent(new Event("change"));
+      return el("div", { class: "momentrow" }, el("label", { class: "row check" }, el("input", {
+        type: "checkbox", checked: row.on, onchange: (ev) => { row.on = ev.target.checked; more.hidden = !row.on; },
+      }), label), more);
+    }));
+  }
+
   /** Everything to pick a look with, on a picture of the house. Changes `look` itself. */
   lookFields(look) {
     const { animations } = this.light;
@@ -2890,9 +3488,7 @@ class EavesPanel extends EavesBase {
         this.swatchGrid((hex) => { target.rgb = rgb(hex); wheel.set(...toHs(target.rgb)); draw(); }));
     };
     const colorBox = colorPicker(look);
-    const groups = this.effectTabs().map((t) => [t.name, t.effects]);
-    const effect = el("select", { "aria-label": "Effect", onchange: (ev) => { look.effect = ev.target.value; show(); } },
-      ...groups.filter(([, list]) => list.length).map(([label, list]) => el("optgroup", { label }, ...list.map((n) => el("option", { value: n }, n)))));
+    const effect = el("select", { "aria-label": "Effect", onchange: (ev) => { look.effect = ev.target.value; show(); } }, ...this.effectOptions());
     if (look.effect) effect.value = look.effect;
     const levelText = el("span", { class: "muted" }, `${look.brightness}%`);
     const level = el("div", { class: "row" }, "Brightness", el("div", { class: "grow" }, el("input", {
@@ -2974,21 +3570,37 @@ class EavesPanel extends EavesBase {
 
   /** From and until, each at a time or around sunset or sunrise. Changes `hours` itself. */
   hourFields(hours) {
-    const momentField = (label, key) => {
-      const m = hours[key];
-      const time = el("input", { type: "time", value: m.time, required: true, "aria-label": `${label} time`, onchange: (ev) => { if (ev.target.value) m.time = ev.target.value.slice(0, 5); } });
-      const offset = el("label", { class: "field" }, el("input", {
-        type: "number", min: -240, max: 240, value: m.offset, "aria-label": `${label}: minutes after, or before with a minus`,
-        onchange: (ev) => { m.offset = Math.max(-240, Math.min(240, Math.round(Number(ev.target.value)) || 0)); ev.target.value = m.offset; },
-      }), "min after (− for before)");
-      const sync = () => { time.hidden = m.type !== "time"; offset.hidden = m.type === "time"; };
-      const type = el("select", { "aria-label": label, onchange: (ev) => { m.type = ev.target.value; sync(); } },
-        ...[["sunset", "Sunset"], ["sunrise", "Sunrise"], ["time", "At a time"]].map(([value, text]) =>
-          el("option", { value, selected: m.type === value }, text)));
-      sync();
-      return el("div", { class: "row moment" }, el("span", { class: "word" }, label), type, time, offset);
+    return el("div", { class: "part" }, this.momentField("From", hours.start), this.momentField("Until", hours.end));
+  }
+
+  /** One stretch around a game or event: at each end the clock or the game decides, whichever
+   *  is first or last. Changes `hours` and `ends` ({before, after, begin, finish}) itself. */
+  spanFields(hours, ends, thing) {
+    const side = (title, label, m, minutes, which) => {
+      const early = minutes === "before";
+      return el("div", { class: "spanside" }, el("strong", {}, title), this.momentField("At", m, label),
+        el("div", { class: "row moment" }, el("span", { class: "word" }, "Or"), el("label", { class: "field" }, el("input", {
+          type: "number", min: 0, max: 720, value: ends[minutes], "aria-label": `${label}: minutes ${minutes} the ${thing}`,
+          onchange: (ev) => { ends[minutes] = Math.max(0, Math.min(720, Math.round(Number(ev.target.value)) || 0)); ev.target.value = ends[minutes]; },
+        }), early ? `min before the ${thing}` : `min after the ${thing}`)),
+        el("div", { class: "part" }, choice(`${label}: whichever comes`, [["first", "Whichever is first"], ["last", "Whichever is last"]], ends[which], (id) => { ends[which] = id; })));
     };
-    return el("div", { class: "part" }, momentField("From", "start"), momentField("Until", "end"));
+    return el("div", { class: "part" }, side("Starts", "Start", hours.start, "before", "begin"), side("Stops", "Stop", hours.end, "after", "finish"),
+      el("p", { class: "muted under-chips" }, thing === "game" ? "While the game's time isn't known yet, only the clock times count." : "For events that last all day, only the clock times count."));
+  }
+
+  momentField(word, m, label = word) {
+    const time = el("input", { type: "time", value: m.time, required: true, "aria-label": `${label} time`, onchange: (ev) => { if (ev.target.value) m.time = ev.target.value.slice(0, 5); } });
+    const offset = el("label", { class: "field" }, el("input", {
+      type: "number", min: -240, max: 240, value: m.offset, "aria-label": `${label}: minutes after, or before with a minus`,
+      onchange: (ev) => { m.offset = Math.max(-240, Math.min(240, Math.round(Number(ev.target.value)) || 0)); ev.target.value = m.offset; },
+    }), "min after (− for before)");
+    const sync = () => { time.hidden = m.type !== "time"; offset.hidden = m.type === "time"; };
+    const type = el("select", { "aria-label": label, onchange: (ev) => { m.type = ev.target.value; sync(); } },
+      ...[["sunset", "Sunset"], ["sunrise", "Sunrise"], ["time", "At a time"]].map(([value, text]) =>
+        el("option", { value, selected: m.type === value }, text)));
+    sync();
+    return el("div", { class: "row moment" }, el("span", { class: "word" }, word), type, time, offset);
   }
 
   openDialog(label, onclose, ...children) {
@@ -3109,25 +3721,105 @@ class EavesPanel extends EavesBase {
     let teams = [];
     let team = null;
     let league = this.lastLeague ?? leagues[0][0];
-    const looks = { day: "colors", before: "colors", during: "chase", win: "win" };
+    const looks = { day: "colors", before: "colors", during: "chase", win: "win", span: "colors" };
     const wanted = {
       day: { on: false }, before: { on: true, minutes: 60 }, during: { on: true }, win: { on: true, minutes: 120 },
+      span: { on: false, ends: { before: 60, after: 0, begin: "first", finish: "last" } },
     };
     const problem = el("p", { class: "problem", role: "alert", hidden: true });
     const fail = (text) => { problem.textContent = text; problem.hidden = !text; };
-    const find = el("input", { type: "search", placeholder: "Find a team", "aria-label": "Find a team", oninput: () => list() });
+    // Short words filter the league that is open. Longer ones also look through all of ESPN.
+    const find = el("input", {
+      type: "search", placeholder: "Search any team or league", "aria-label": "Search any team or league",
+      oninput: () => { list(); clearTimeout(waiting); waiting = setTimeout(search, 500); },
+    });
     const found = fadeEnds(el("div", { class: "chips picklist choice" }));
-    const list = () => {
-      const text = find.value.trim().toLowerCase();
-      const match = teams.filter((t) => t.name.toLowerCase().includes(text));
-      found.replaceChildren(...match.slice(0, 60).map((t) => el("button", {
-        type: "button", "aria-pressed": String(t === team), onclick: () => { team = t; fail(""); list(); showColors(); },
-      }, t.name)), ...(match.length > 60 ? [el("span", { class: "muted" }, "Type a name to see more.")] : []));
+    let waiting = null;
+    let everywhere = null; // the answer to a search: {text, teams, leagues} or {text, problem}
+    const typed = () => find.value.trim().toLowerCase();
+    const search = async () => {
+      const text = typed();
+      if (text.length < 3) return;
+      let answer;
+      try {
+        answer = await this.ask("find_team", { text });
+      } catch (err) {
+        answer = { teams: [], leagues: [], problem: err.message };
+      }
+      if (text !== typed()) return;
+      everywhere = { text, ...answer };
+      list();
     };
+    /** A team from the search, or of a league that isn't in the usual list: see if it has games. */
+    const choose = async (wanted, from) => {
+      fail("");
+      team = null;
+      showColors("Loading the team…");
+      choosing = wanted;
+      list();
+      try {
+        const answer = await this.ask("team", { league: from, team: wanted.id });
+        if (choosing !== wanted) return;
+        team = { ...answer, league: from };
+      } catch (err) {
+        if (choosing !== wanted) return;
+        fail(err.message);
+      }
+      choosing = null;
+      showColors();
+      list();
+    };
+    let choosing = null;
+    const list = () => {
+      const text = typed();
+      const isOn = (t, from) => String((team?.id === t.id && team.league === from) || choosing === t);
+      const match = teams.filter((t) => t.name.toLowerCase().includes(text));
+      const chips = match.slice(0, 60).map((t) => el("button", {
+        type: "button", "aria-pressed": isOn(t, league),
+        onclick: () => {
+          if (!usual.has(league)) return choose(t, league);
+          choosing = null;
+          team = { ...t, league };
+          fail("");
+          list();
+          return showColors();
+        },
+      }, t.name));
+      const note = (words) => chips.push(el("span", { class: "muted" }, words));
+      if (match.length > 60) note("Type a name to see more.");
+      if (text.length >= 3 && everywhere?.text !== text) note("Searching…");
+      else if (text.length >= 3) {
+        const here = new Set(match.map((t) => t.id));
+        chips.push(
+          ...everywhere.leagues.map((l) => el("button", {
+            type: "button",
+            onclick: () => {
+              if (!leagues.some(([id]) => id === l.league)) leagues.push([l.league, l.name]);
+              league = l.league;
+              find.value = "";
+              listLeagues();
+              load();
+            },
+          }, `${l.name} ›`)),
+          ...everywhere.teams.filter((t) => t.league !== league || !here.has(t.id)).map((t) => el("button", {
+            type: "button", "aria-pressed": isOn(t, t.league), onclick: () => choose(t, t.league),
+          }, t.name, el("span", { class: "muted about" }, t.about))));
+        if (everywhere.problem) note(everywhere.problem);
+        else if (!chips.length) note("Nothing found.");
+      }
+      const scroll = found.scrollTop;
+      found.replaceChildren(...chips);
+      found.scrollTop = scroll;
+    };
+    const usual = new Set(leagues.map(([id]) => id));
+    if (this.foundLeague && !usual.has(this.foundLeague[0])) leagues.push(this.foundLeague);
+    const leagueSelect = el("select", { "aria-label": "League", onchange: (ev) => { league = leagues[ev.target.selectedIndex][0]; load(); } });
+    const listLeagues = () => leagueSelect.replaceChildren(...leagues.map(([id, label]) => el("option", { selected: id === league }, label)));
+    listLeagues();
     const load = async () => {
       const asked = league;
       teams = [];
-      team = null;
+      team = choosing = null;
       showColors();
       found.replaceChildren(el("span", { class: "muted" }, "Loading the teams…"));
       try {
@@ -3140,20 +3832,15 @@ class EavesPanel extends EavesBase {
       }
     };
     const colorRow = el("div", { class: "row part", hidden: true });
-    const showColors = () => {
-      colorRow.hidden = !team;
-      if (team) colorRow.replaceChildren(sample(teamColors(team)), el("span", {}, team.name));
+    const showColors = (words = null) => {
+      colorRow.hidden = !team && !words;
+      if (words) colorRow.replaceChildren(el("span", { class: "muted" }, words));
+      else if (team) colorRow.replaceChildren(sample(teamColors(team)), el("span", {}, team.name));
     };
-    const evening = this.evening();
-    const moments = el("div", {}, ...GAME_TIMES.map(([id, label]) => {
-      const row = wanted[id];
-      return el("div", { class: "row part" }, el("label", { class: "row check" }, el("input", {
-        type: "checkbox", checked: row.on, onchange: (ev) => { row.on = ev.target.checked; },
-      }), label), row.minutes ? el("label", { class: "field" }, el("input", {
-        type: "number", min: 1, max: 720, value: row.minutes, "aria-label": `Minutes: ${label}`,
-        onchange: (ev) => { row.minutes = Math.max(1, Math.min(720, Math.round(Number(ev.target.value)) || 60)); ev.target.value = row.minutes; },
-      }), "min") : id === "day" ? el("span", { class: "muted" }, `${this.moment(evening.start)} to ${this.moment(evening.end)}`) : null);
-    }));
+    const hours = { day: this.evening(), span: this.evening() };
+    const moments = this.momentRows(GAME_TIMES, wanted, hours, {
+      day: "Team colors", span: "Team colors", before: "Team colors", during: "Moving team colors", win: "Fast, sparkling team colors",
+    });
     const save = el("button", { class: "main" }, "Add");
     const { light } = this;
     /** The team's effect of this kind, made when it isn't there yet. */
@@ -3174,9 +3861,9 @@ class EavesPanel extends EavesBase {
       onsubmit: async (ev) => {
         ev.preventDefault();
         if (!team) return fail("Pick a team.");
-        const chosen = ["win", "during", "before", "day"].filter((id) => wanted[id].on);
+        const chosen = ["win", "during", "before", "span", "day"].filter((id) => wanted[id].on);
         if (!chosen.length) return fail("Pick at least one moment.");
-        const has = (id) => this.plan.rules.some((r) => r.game?.league === league && r.game.team === team.id && r.game.when === id);
+        const has = (id) => this.plan.rules.some((r) => r.game?.league === team.league && r.game.team === team.id && r.game.when === id);
         const missing = chosen.filter((id) => !has(id));
         if (!missing.length) return fail(`There are rules for ${team.name} at these moments already.`);
         save.disabled = true;
@@ -3184,15 +3871,16 @@ class EavesPanel extends EavesBase {
           const rules = [];
           for (const id of missing) {
             rules.push({
-              id: newId(), name: `${team.short}: ${{ day: "game day", before: "before", during: "game", win: "win!" }[id]}`.slice(0, 60),
-              enabled: true, hours: id === "day" ? evening : null,
-              game: { league, team: team.id, name: team.name, when: id, minutes: wanted[id].minutes ?? 60 },
-              look: { type: "effect", effect: await effectFor(looks[id]), brightness: 100 },
+              id: newId(), name: `${team.short}: ${{ day: "game day", before: "before", during: "game", win: "win!", span: "around the game" }[id]}`.slice(0, 60),
+              enabled: true, hours: hours[id] ?? null,
+              game: { league: team.league, team: team.id, name: team.name, when: id, minutes: wanted[id].minutes ?? 60, ...wanted[id].ends },
+              look: wanted[id].look ?? { type: "effect", effect: await effectFor(looks[id]), brightness: 100 },
             });
           }
           // Above the others, so a game comes before a theme.
           if (await this.saveRules([...rules, ...this.plan.rules])) {
             this.lastLeague = league;
+            this.foundLeague = leagues.find(([id]) => id === league);
             return dialog.close();
           }
           fail(this.saveProblem);
@@ -3204,16 +3892,121 @@ class EavesPanel extends EavesBase {
       },
     },
     el("h2", {}, "Add a team"),
-    el("div", { class: "row" }, el("select", { "aria-label": "League", onchange: (ev) => { league = leagues[ev.target.selectedIndex][0]; load(); } },
-      ...leagues.map(([id, label]) => el("option", { selected: id === league }, label))), find),
+    el("div", { class: "row" }, leagueSelect, el("div", { class: "grow" }, find)),
     found, colorRow,
-    el("h3", {}, "When to show the team's colors"), moments,
-    el("p", { class: "muted" }, "This adds a rule for each, above your other rules. You can change them and their effects afterwards. Games come from ESPN, which only gets the league and team."),
+    el("h3", {}, "When, and what to show"), moments,
+    el("p", { class: "muted" }, "At a stop the next rule that applies takes over. If there is none, the lights go off. This adds a rule for each, above your other rules. You can change them afterwards. Games come from ESPN, which only gets the league, the team and what you search for."),
     problem,
     el("div", { class: "row actions" }, el("span", { class: "grow" }),
       el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
-    const dialog = this.openDialog("Add a team", () => {}, form);
+    const dialog = this.openDialog("Add a team", () => clearTimeout(waiting), form);
     return load();
+  }
+
+  /** Rules for the events of a calendar, like those for a team. */
+  addCalendar() {
+    const { calendars, light } = this;
+    let calendar = calendars[0]?.[0];
+    let text = "";
+    const wanted = {
+      day: { on: false }, before: { on: false, minutes: 60 },
+      during: { on: true, hours: "Events that last all day have no times, so these hours are used for them:" }, after: { on: false, minutes: 60 },
+      span: { on: false, ends: { before: 60, after: 0, begin: "first", finish: "last" } },
+    };
+    const hours = { day: this.evening(), during: this.evening(), span: this.evening() };
+    const problem = el("p", { class: "problem", role: "alert", hidden: true });
+    const fail = (message) => { problem.textContent = message; problem.hidden = !message; };
+    const save = el("button", { class: "main" }, "Add");
+
+    // A calendar by its link, which Home Assistant then follows by itself.
+    const which = el("div", { class: "row part" });
+    const listCalendars = () => {
+      which.hidden = !calendars.length;
+      which.replaceChildren(el("select", { "aria-label": "Calendar", onchange: (ev) => { calendar = calendars[ev.target.selectedIndex][0]; } },
+        ...calendars.map(([id, label]) => el("option", { selected: id === calendar }, label))),
+      el("button", { type: "button", "aria-expanded": String(!importBox.hidden), onclick: () => { importBox.hidden = !importBox.hidden; listCalendars(); } }, "Import from a link"));
+    };
+    const linkName = el("input", { type: "text", maxLength: 60, "aria-label": "Name of the calendar", placeholder: "Name, for example: Family" });
+    const link = el("input", { type: "text", inputMode: "url", maxLength: 2000, "aria-label": "Link to the calendar", placeholder: "webcal://… or https://…", autocomplete: "off" });
+    const linkProblem = el("p", { class: "problem", role: "alert", hidden: true });
+    const importButton = el("button", { type: "button", class: "main", onclick: () => bring() }, "Import");
+    const bring = async () => {
+      const wrong = (message) => { linkProblem.textContent = message; linkProblem.hidden = !message; };
+      if (!link.value.trim() || !linkName.value.trim()) return wrong("Fill in the name and the link.");
+      wrong("");
+      importButton.disabled = true;
+      importButton.textContent = "Importing…";
+      try {
+        const found = await this.ask("import_calendar", { name: linkName.value.trim(), url: link.value.trim() });
+        calendars.push([found.calendar, found.name]);
+        calendar = found.calendar;
+        link.value = linkName.value = "";
+        importBox.hidden = true;
+        listCalendars();
+      } catch (err) {
+        wrong(err.message);
+      }
+      importButton.disabled = false;
+      importButton.textContent = "Import";
+      return undefined;
+    };
+    const importBox = el("div", { class: "importbox", hidden: calendars.length > 0 },
+      el("div", {}, linkName), el("div", { class: "part" }, link),
+      el("ul", { class: "plain muted" },
+        el("li", {}, el("strong", {}, "Google"), ": on a computer, open Google Calendar's settings, pick the calendar and copy “Secret address in iCal format”."),
+        el("li", {}, el("strong", {}, "Apple"), ": in Calendar, open the calendar's sharing settings, turn on Public Calendar and copy its link. Anyone with that link can see the calendar."),
+        el("li", {}, el("strong", {}, "Outlook and others"), ": publish the calendar and copy the ICS link.")),
+      el("p", { class: "muted" }, "The calendar is added to Home Assistant, which looks for changes once a day."),
+      linkProblem, el("div", { class: "row" }, importButton));
+    listCalendars();
+
+    const form = el("form", {
+      novalidate: true,
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        if (link.value.trim()) return bring();
+        if (!calendar) return fail("Import a calendar first.");
+        // The shorter moments first, so they come before the whole day.
+        const chosen = ["before", "after", "during", "span", "day"].filter((id) => wanted[id].on);
+        if (!chosen.length) return fail("Pick at least one moment.");
+        const kind = (id) => (id === "during" ? "event" : id);
+        const missing = chosen.filter((id) => !this.plan.rules.some(({ event }) => event?.calendar === calendar
+          && event.text.toLowerCase() === text.toLowerCase() && event.when === kind(id)));
+        if (!missing.length) return fail("There are rules for these events at these moments already.");
+        const title = (text || calendars.find(([id]) => id === calendar)[1]).slice(0, 40);
+        save.disabled = true;
+        try {
+          if (!light.links.events) {
+            const links = { ...light.links, events: true };
+            await this.ask("save_links", { entry_id: light.entry_id, ...links });
+            light.links = links;
+          }
+          const rules = missing.map((id) => ({
+            id: newId(), name: `${title}: ${{ day: "all day", before: "before", during: "during", after: "after", span: "around it" }[id]}`, enabled: true, hours: hours[id] ?? null,
+            event: { calendar, text, when: kind(id), before: 0, after: 0, ...wanted[id].ends, ...(wanted[id].minutes ? { [id]: wanted[id].minutes } : {}) },
+            look: wanted[id].look,
+          }));
+          if (await this.saveRules([...rules, ...this.plan.rules])) return dialog.close();
+          fail(this.saveProblem);
+        } catch (err) {
+          fail(err.message);
+        }
+        save.disabled = false;
+        return undefined;
+      },
+    },
+    el("h2", {}, "Add a calendar"), which, importBox,
+    el("div", { class: "part" }, el("input", {
+      type: "text", maxLength: 100, "aria-label": "Words in the title", placeholder: "Only events with these words (optional)",
+      oninput: (ev) => { text = ev.target.value.trim(); },
+    })),
+    el("h3", {}, "When, and what to show"), this.momentRows(EVENT_TIMES, wanted, hours),
+    el("p", { class: "muted" }, `At a stop the next rule that applies takes over. If there is none, the lights go off. This adds a rule for each, above your other rules. You can change them afterwards.${light.links.events ? "" : " It also turns on “Let calendar events control the lights” in House setup."}`),
+    problem,
+    el("div", { class: "row actions" }, el("span", { class: "grow" }),
+      el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
+    const dialog = this.openDialog("Add a calendar", () => {}, form);
+    return dialog;
   }
 
   /** Add or change a rule for normal days. */
@@ -3262,15 +4055,17 @@ class EavesPanel extends EavesBase {
 
     // Following a calendar, instead of days and season.
     const { calendars } = this;
-    const event = { calendar: calendars[0]?.[0] ?? "", text: "", when: "event", before: 0, after: 0, ...rule.event };
+    const event = { calendar: calendars[0]?.[0] ?? "", text: "", when: "event", before: 0, after: 0, begin: "first", finish: "last", ...rule.event };
     if (event.calendar && !calendars.some(([id]) => id === event.calendar)) calendars.push([event.calendar, event.calendar]);
     let follows = Boolean(rule.event);
-    const { game } = rule; // made with "Add a team"; the team itself stays
+    // Made with "Add a team"; the team itself stays.
+    const game = rule.game && Object.assign(rule.game, { before: 60, after: 0, begin: "first", finish: "last", ...rule.game });
     const minutes = (key, label) => el("label", { class: "field" }, el("input", {
       type: "number", min: 0, max: 720, value: event[key], "aria-label": label,
-      onchange: (ev) => { event[key] = Math.max(0, Math.min(720, Math.round(Number(ev.target.value)) || 0)); ev.target.value = event[key]; },
+      onchange: (ev) => { event[key] = Math.max(0, Math.min(720, Math.round(Number(ev.target.value)) || 0)); showHours(); },
     }), label);
-    const around = el("div", { class: "row part" }, minutes("before", "min before"), minutes("after", "min after"));
+    const aroundFields = { before: minutes("before", "min before"), after: minutes("after", "min after") };
+    const around = el("div", { class: "row part" }, aroundFields.before, aroundFields.after);
     const allDay = el("p", { class: "muted under-chips" }, "Events that last all day have no times, so these hours are used for them:");
     const eventBox = el("div", {},
       el("div", { class: "row part" }, el("select", { "aria-label": "Calendar", onchange: (ev) => { event.calendar = calendars[ev.target.selectedIndex][0]; } },
@@ -3286,27 +4081,38 @@ class EavesPanel extends EavesBase {
     const hourPart = el("div");
     const gameMinutes = game && el("label", { class: "field part" }, el("input", {
       type: "number", min: 1, max: 720, value: game.minutes, "aria-label": "Minutes",
-      onchange: (ev) => { game.minutes = Math.max(1, Math.min(720, Math.round(Number(ev.target.value)) || 60)); ev.target.value = game.minutes; },
+      onchange: (ev) => { game.minutes = Math.max(1, Math.min(720, Math.round(Number(ev.target.value)) || 60)); ev.target.value = game.minutes; showGame(); },
     }), "minutes");
+    const gameSpan = el("div", { class: "span" });
     const hourTitle = el("h3", {}, "Hours");
     const showGame = () => {
+      const texts = startStop(game.when, game.minutes, "game");
+      gameSpan.replaceChildren(...(texts ? startStopRows(texts) : game.when === "span" ? [this.spanFields(hours, game, "game")] : []));
       gameMinutes.hidden = !["before", "win"].includes(game.when);
       hourTitle.hidden = hourPart.hidden = game.when !== "day";
     };
     const gameBox = game && el("div", {}, el("p", {}, game.name),
-      choice("Moment", GAME_TIMES, game.when, (id) => { game.when = id; showGame(); }), gameMinutes);
+      choice("Moment", GAME_TIMES, game.when, (id) => { game.when = id; showGame(); }), gameMinutes, gameSpan);
+    const eventSpan = el("div", { class: "span" });
     const showHours = () => {
-      const mode = follows && event.when === "event" ? "event" : ownHours ? "own" : "any";
-      around.hidden = allDay.hidden = mode !== "event";
-      hourBox.hidden = mode === "any";
+      const mode = follows && event.when !== "day" ? event.when : ownHours ? "own" : "any";
+      const texts = startStop(mode, event[mode], "event");
+      eventSpan.replaceChildren(...(mode === "span" ? [this.spanFields(hours, event, "event")] : texts ? startStopRows(texts) : []));
+      for (const key of ["before", "after"]) aroundFields[key].querySelector("input").value = event[key];
+      allDay.hidden = mode !== "event";
+      for (const key of ["before", "after"]) aroundFields[key].hidden = mode !== "event" && mode !== key;
+      around.hidden = !["event", "before", "after"].includes(mode);
+      hourBox.hidden = !["event", "own"].includes(mode);
       hourPart.replaceChildren(choice("Hours", [
-        ...(follows ? [["event", "During the event"]] : []),
+        ...(follows ? [["event", "During the event"], ["before", "Before it"], ["after", "After it"], ["span", "From before to after"]] : []),
         ["own", "Set hours"], ["any", "Whenever the lights are scheduled on"],
       ], mode, (id) => {
-        event.when = id === "event" ? "event" : "day";
-        if (id !== "event") ownHours = id === "own";
+        event.when = ["event", "before", "after", "span"].includes(id) ? id : "day";
+        if (event.when === "day") ownHours = id === "own";
+        if (id in aroundFields && !event[id]) event[id] = 60;
+        if (id === "span" && !event.before) event.before = 60;
         showHours();
-      }), around, allDay, hourBox);
+      }), around, eventSpan, allDay, hourBox);
     };
     const showDays = () => {
       dayPart.hidden = follows;
@@ -3329,11 +4135,13 @@ class EavesPanel extends EavesBase {
       onsubmit: (ev) => {
         ev.preventDefault();
         if (!rule.days.length && !follows) return fail("Pick at least one day of the week.");
+        if (follows && event.when in aroundFields && !event[event.when]) return fail("Set at least one minute.");
         if (look.type === "effect" && !look.effect) return fail("There are no effects to pick yet.");
         const { colors, ...clean } = rule;
         Object.assign(clean, {
           name: name.value.trim() || this.lookTitle(look).slice(0, 60),
-          hours: game && game.when !== "day" ? null : ownHours || (follows && event.when === "event") ? hours : null,
+          hours: game && game.when !== "day" ? (game.when === "span" ? hours : null)
+            : follows && event.when !== "day" ? (event.when in aroundFields ? null : hours) : ownHours ? hours : null,
           season: seasonal && !follows && !game ? season : null,
           event: follows ? event : null,
         });
@@ -3352,7 +4160,8 @@ class EavesPanel extends EavesBase {
     canFollow && !game ? choice("When", [["days", "Certain days"], ["event", "A calendar event"]], follows ? "event" : "days", (id) => { follows = id === "event"; showDays(); }) : null,
     game ? null : canFollow ? el("div", { class: "part" }, dayPart, eventBox) : dayPart,
     hourTitle, hourPart,
-    el("h3", {}, "Name"), name, problem,
+    el("h3", {}, "Name"), name,
+    el("p", { class: "muted" }, "A color or scene you pick by hand stays until the calendar's next change."), problem,
     el("div", { class: "row actions" },
       isNew ? null : el("button", { type: "button", onclick: () => store(this.plan.rules.filter((r) => r.id !== rule.id)) }, "Delete"),
       el("span", { class: "grow" }),
@@ -3383,7 +4192,7 @@ const PANEL_STYLES = `
   .palette button { touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .ghost { position: fixed; left: 0; top: 0; z-index: 3; pointer-events: none; margin: -44px 0 0 -30px; padding: 6px 14px; border-radius: 18px; background: var(--primary-color); color: var(--text-primary-color, #fff); width: fit-content; }
   .detail { gap: 8px 12px; } .detail input[type=range] { width: 110px; } .stepper { display: inline-flex; align-items: center; gap: 8px; } .stepper button { padding: 0 14px; font-size: 20px; } .stepper span { min-width: 62px; text-align: center; }
-  .bar { padding: 8px 8px 0; min-height: 52px; }
+  .bar { padding: 8px 8px 0; min-height: 44px; }
   section > .row + .chips { margin-top: 12px; }
   .colors { display: flex; align-items: center; gap: 24px; margin-top: 16px; }
   .wheel { position: relative; flex: none; width: 200px; height: 200px; border-radius: 50%; cursor: crosshair; touch-action: none;
@@ -3411,14 +4220,23 @@ const PANEL_STYLES = `
   .panetabs button { flex: 1 1 0; min-width: 0; min-height: 50px; padding: 6px 4px; font-weight: 500; border: 0; border-radius: 0; border-bottom: 3px solid transparent; border-top: 3px solid transparent; color: var(--secondary-text-color); }
   .panetabs button[aria-selected=true] { color: var(--primary-text-color); border-bottom-color: var(--primary-color); background: color-mix(in srgb, var(--primary-color) 14%, transparent); }
   .panetabs button:focus-visible { outline-offset: -3px; }
-  .scopenote { padding: 0 0 12px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .row.wholeonly > .grow { min-width: 260px; }
+  .panetabs .cannot { opacity: .45; }
+  .scopebar { padding: 12px 16px; } .scopebar > .muted { margin-bottom: 8px; } .scopebar + .panetabs { border-top: 1px solid var(--line); }
+  .animations h3 { margin: 0; } .animations .chips { margin-top: 10px; } .animations .chips + .row { margin-top: 24px; } .animations > .muted { margin: 4px 0 0; }
+  dialog.wide { width: min(760px, calc(100vw - 16px)); } .transport { padding: 8px 0; background: var(--solid); } .time { min-width: 104px; text-align: right; font-variant-numeric: tabular-nums; }
+  .steps { display: flex; overflow-x: auto; scrollbar-width: thin; border: 1px solid var(--line); }
+  .steps button { flex: 1 0 64px; display: grid; gap: 2px; justify-items: center; padding: 0 0 6px; border: 0; border-radius: 0; } .steps button + button { border-left: 1px solid var(--line); }
+  .steps .sample { width: 100%; height: 14px; border: 0; border-radius: 0; } .steps .muted { font-size: 12px; }
+  .steps button[aria-pressed=true] { background: color-mix(in srgb, var(--primary-color) 22%, transparent); box-shadow: inset 0 -3px var(--primary-color); } .steps button.playing { background: color-mix(in srgb, var(--primary-text-color) 14%, transparent); } .steps button:focus-visible { outline-offset: -3px; }
+  .pickrow { border: 0; border-radius: 8px; padding: 2px 4px; text-align: left; }
   .darken { margin-top: 12px; } .under-chips { margin: 12px 0 0; } .ranges { width: 180px !important; }
   .partrow { border-top: 1px solid var(--line); padding: 12px 0; } .partrow .colors { margin: 12px 0 0; }
   .pieces input[type=text] { display: block; margin-top: 6px; max-width: 260px; }
   .place { flex-basis: 100%; padding-left: 36px; } .place p { flex-basis: 100%; margin: 0; } .pieces .string { border-top: 2px solid var(--primary-color); }
   .effects .strip { margin-top: 12px; } .effects .strip + .chips { margin-top: 12px; }
   .picklist { max-height: 32vh; overflow-y: auto; margin-top: 12px; padding: 3px; } input[type=search] { max-width: 100%; }
-  .gear { font-size: 22px; line-height: 1; padding: 4px 12px; }
+  .setup { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; } .setup svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
   .under { margin: 4px 8px 4px; } .last { margin-bottom: 0; }
   h2.grow { margin: 0; } .grow { flex: 1; min-width: 0; }
   .calendar { display: grid; gap: 16px; } .calendar > * { min-width: 0; }
@@ -3438,10 +4256,16 @@ const PANEL_STYLES = `
   .list .grow { min-width: 180px; } .list .disabled > :not(.tools) { opacity: .5; }
   dialog { width: min(560px, calc(100vw - 16px)); max-height: calc(100dvh - 32px); padding: 16px; border: 1px solid var(--line); border-radius: 16px; background: var(--solid); color: var(--primary-text-color); }
   dialog::backdrop { background: rgba(0,0,0,.55); }
-  dialog .house { max-height: 22vh; }
+  dialog .house, dialog .house.space { max-height: 20vh; } dialog.wide .house.picking { max-height: 24vh; }
+  .stage .house:not(.building) { max-height: 22vh; } .stage .house.picking { max-height: 34vh; }
   .pickday[aria-pressed=true] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
   .part { margin-top: 12px; } .part select { max-width: 100%; }
   .small .wheel { width: 130px; height: 130px; } .colors.small { margin: 12px 0; }
+  .importbox { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; } .importbox ul { margin: 12px 0; } .importbox li { margin-top: 4px; }
+  .about { margin-left: 6px; font-size: 12px; } button[aria-pressed=true] .about { color: inherit; }
+  .rules { margin-top: 14px; } .help { width: 32px; height: 32px; min-height: 0; padding: 0; border-radius: 50%; } .help[aria-expanded=true] { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .span { margin: 10px 0 0; } .span strong { display: inline-block; min-width: 52px; } .spanside + .spanside { margin-top: 14px; }
+  .momentrow { padding: 6px 0; } .momentrow + .momentrow { border-top: 1px solid var(--line); } .momentmore { padding: 0 0 8px 32px; } ul.plain { margin: 0; padding-left: 20px; }
   .moment { margin-top: 8px; } .word { width: 44px; }
   input[type=text], input[type=time], input[type=date] { background: var(--primary-background-color); border: 1px solid var(--line); border-radius: 8px; min-height: 36px; padding: 4px 10px; }
   input[type=text] { width: 100%; }
@@ -3455,7 +4279,7 @@ const PANEL_STYLES = `
   .effect-view::after { top: 100%; background: linear-gradient(var(--solid), transparent); }
   dialog.more-above:not(:has(.effect-view))::before, dialog.more-below::after, dialog.more-below .actions::before, dialog.more-above .effect-view::after { opacity: 1; }
   .toast { border: 1px solid var(--line); box-shadow: 0 2px 12px rgba(0,0,0,.45); position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 12px 18px; border-radius: 8px; background: #323232; color: #fff; z-index: 2; }
-  @media (max-width: 600px) { main { padding: 8px; gap: 8px; } section { padding: 12px; } section.tabbed { padding: 0; } .pane { padding: 12px; } .panetabs button { font-size: 15px; } .stage .house { max-height: 30vh; } .stage .house.building { max-height: 26vh; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
+  @media (max-width: 600px) { header { padding: 8px; gap: 8px; } nav button { padding: 0 10px; } main { padding: 8px; gap: 8px; } section { padding: 12px; } section.tabbed { padding: 0; } .pane, .scopebar { padding: 12px; } .panetabs button { font-size: 15px; } .stage .house:not(.building) { max-height: 19vh; } .stage .house.picking { max-height: 30vh; } .stage .house.building { max-height: 26vh; } .colors { flex-direction: column; } .calendar { gap: 8px; } .day { min-height: 58px; padding: 4px; } .day .label { display: none; } .entry { display: inline-flex; } .list .grow { min-width: 60%; } }
 `;
 
 class EavesCard extends EavesBase {

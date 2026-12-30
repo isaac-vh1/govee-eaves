@@ -1,4 +1,4 @@
-"""The light schedule in Home Assistant's own Calendar, when that is turned on in Settings."""
+"""The light schedule in Home Assistant's own Calendar, when that is turned on in House setup."""
 
 from __future__ import annotations
 

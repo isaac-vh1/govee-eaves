@@ -16,7 +16,7 @@ from custom_components.govee_eaves.schedule import plan
 
 from .test_main_light import MAIN, setup
 from .test_panel import ask
-from .test_schedule import DAY, NIGHTLY, at, moment, rule
+from .test_schedule import DAY, NIGHTLY, SUNSET, at, moment, rule
 
 BLUE, GREEN, RED = (0, 0, 255), (0, 255, 0), (255, 0, 0)
 NFL = "football/nfl"
@@ -80,6 +80,43 @@ def test_days_with_a_game() -> None:
         assert slots([theme, NIGHTLY], played) == [("Theme", "10 17:00", "10 23:00")]
         assert slots([hours], played) == [("Hours", "10 06:00", "10 23:30")]
     assert slots([theme, hours, NIGHTLY]) == [("Every night", "10 17:00", "10 23:00")]
+
+
+def test_whichever_comes_first_or_last() -> None:
+    # Sunset (17:00) or 60 min before the game, until 23:00 or the end of the game.
+    whole = rule("Whole", RED, (SUNSET, at("23:00")), game=follow("span"))
+
+    def shown(start, end, *rules, days=2):
+        games = {KEY: [{"id": "1", "title": "", "start": start, "end": end, "done": False, "won": False}]}
+        last = DAY + timedelta(days=days - 1)
+        return [
+            (s.rule["name"], f"{s.start:%d %H:%M}", f"{s.end:%d %H:%M}")
+            for s in plan(list(rules or [whole]), DAY, last, moment, games=games)
+        ]
+
+    def utc(day, clock):
+        return f"2026-12-{day}T{clock}:00+00:00"
+
+    assert shown(utc(10, "19:00"), utc(10, "22:15")) == [("Whole", "10 17:00", "10 23:00")]
+    assert shown(utc(10, "13:00"), utc(10, "16:15")) == [("Whole", "10 12:00", "10 23:00")]
+    assert shown(utc(10, "21:30"), utc(11, "00:45")) == [("Whole", "10 17:00", "11 00:45")]
+    # Shortly after midnight is still the evening before.
+    assert shown(utc(11, "01:00"), utc(11, "04:15")) == [("Whole", "10 17:00", "11 04:15")]
+    # The other way around at both ends, with time after the game.
+    short = rule("Short", RED, (SUNSET, at("23:00")),
+                 game=follow("span", begin="last", finish="first", before=30, after=20))
+    assert shown(utc(10, "19:00"), utc(10, "22:15"), short) == [("Short", "10 18:30", "10 22:35")]
+    assert shown(utc(10, "09:00"), utc(10, "12:15"), short) == [], "over before it could start"
+    # Only the clock counts while the time isn't known.
+    assert shown("2026-12-10", "2026-12-10") == [("Whole", "10 17:00", "10 23:00")]
+    # A win on top of it.
+    during = rule("During", GREEN, game=follow("during"))
+    assert shown(utc(10, "19:00"), utc(10, "22:15"), during, whole) == [
+        ("Whole", "10 17:00", "10 19:00"), ("During", "10 19:00", "10 22:15"),
+        ("Whole", "10 22:15", "10 23:00"),
+    ]
+    with pytest.raises(vol.Invalid, match="hours"):
+        rule("Whole", RED, game=follow("span"))
 
 
 def test_game_rules_are_checked() -> None:
@@ -206,6 +243,58 @@ async def test_teams(hass: HomeAssistant, controller, hass_ws_client, aioclient_
         {"id": "26", "name": "Seattle Seahawks", "short": "Seahawks", "colors": ["002a5c", "69be28"]},
     ]
     assert not (await ask(client, "teams", league="chess/world"))["success"]
+
+
+async def test_find_any_team(hass: HomeAssistant, controller, hass_ws_client, aioclient_mock) -> None:
+    await setup(hass)
+    client = await hass_ws_client(hass)
+
+    def item(kind, name, sport, league, uid="s:600~t:142", about="Eredivisie"):
+        return {"type": kind, "displayName": name, "sport": sport, "defaultLeagueSlug": league,
+                "uid": uid, "subtitle": about}
+
+    aioclient_mock.get(sports.SEARCH_URL, status=403)
+    assert "searched" in (await ask(client, "find_team", text="feyenoord"))["error"]["message"]
+    aioclient_mock.clear_requests()
+    listed = [
+        item("team", "Feyenoord", "soccer", "ned.1"),
+        item("team", "Seattle Seahawks", "football", "nfl", "s:20~l:28~t:26", "NFL"),
+        item("team", "Leinster", "rugby", "270557"),  # has no schedules
+        item("team", "Mumbai", "cricket", None),
+        item("team", "Odd", "soccer", "../../x"),
+        item("team", "No number", "soccer", "ned.1", "s:600"),
+        item("league", "Dutch Eredivisie", "soccer", "ned.1", "s:600~l:725"),
+    ]
+    aioclient_mock.get(sports.SEARCH_URL, json={"results": [{"contents": listed}]})
+    found = {
+        "teams": [
+            {"league": "soccer/ned.1", "id": "142", "name": "Feyenoord", "about": "Eredivisie"},
+            {"league": NFL, "id": "26", "name": "Seattle Seahawks", "about": "NFL"},
+        ],
+        "leagues": [{"league": "soccer/ned.1", "name": "Dutch Eredivisie"}],
+    }
+    assert (await ask(client, "find_team", text="Feyenoord"))["result"] == found
+    asked = aioclient_mock.call_count
+    assert (await ask(client, "find_team", text=" feyenoord "))["result"] == found
+    assert aioclient_mock.call_count == asked, "the same search isn't sent again"
+    assert not (await ask(client, "find_team", text="ab"))["success"]
+
+    url = f"{sports.URL}/soccer/ned.1/teams/142"
+    team = {"id": "142", "displayName": "Feyenoord Rotterdam", "shortDisplayName": "Feyenoord", "color": "ef2f24"}
+    aioclient_mock.get(url, json={"team": team})
+    aioclient_mock.get(f"{url}/schedule", status=500)
+    answer = await ask(client, "team", league="soccer/ned.1", team="142")
+    assert "no game schedule" in answer["error"]["message"]
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(url, json={"team": team})
+    aioclient_mock.get(f"{url}/schedule", json={"events": []})
+    answer = await ask(client, "team", league="soccer/ned.1", team="142")
+    assert answer["result"]["colors"] == ["ef2f24"]
+    # Leagues that are no longer listed keep working, and others get a usual length.
+    rule("Game", RED, game={**follow("win"), "league": "soccer/esp.1"})
+    assert sports.usual_length("soccer/ned.1") == timedelta(minutes=120)
+    with pytest.raises(vol.Invalid):
+        rule("Game", RED, game={**follow("win"), "league": "soccer/../x"})
 
 
 async def test_tabs_and_colors(hass: HomeAssistant, controller, hass_ws_client) -> None:

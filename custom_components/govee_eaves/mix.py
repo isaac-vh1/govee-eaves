@@ -67,12 +67,21 @@ def interval(layers: Sequence[Layer]) -> float:
     return own.INTERVAL if mine else effects.DEFAULT_INTERVAL
 
 
-def _colors(item: Layer, every: int, seconds: float) -> Callable[[int], Sequence[RGB]]:
+def _colors(item: Layer, every: int, seconds: float, total: int) -> Callable[[int], Sequence[RGB]]:
     """What a layer shows at each frame, asked for in order."""
     look, count = item["look"], len(item["bulbs"])
     if look["type"] != "effect":
         plain: list[RGB] = [tuple(look.get("rgb", OFF))] * count  # type: ignore[list-item]
         return lambda _step: plain
+    if "own" in look and look["own"]["kind"] == own.TIMELINE:
+        # It says what each bulb of the house does. On a part, those bulbs do just that.
+        whole = own.drawing(look["own"], total)
+
+        def pick(step: int) -> Sequence[RGB]:
+            frame = whole(step * seconds)
+            return [frame[bulb - 1] for bulb in item["bulbs"]]
+
+        return pick
     if "own" in look:
         draw = own.drawing(look["own"], count)
         return lambda step: draw(step * seconds)
@@ -88,11 +97,13 @@ def _colors(item: Layer, every: int, seconds: float) -> Callable[[int], Sequence
     return advance
 
 
-def frames(layers: Sequence[Layer], count: int) -> effects.Frames:
-    """Endless frames of the whole run."""
-    seconds = interval(layers)
-    every = round(effects.DEFAULT_INTERVAL / seconds)
-    running = [_colors(item, every, seconds) for item in layers]
+def frames(
+    layers: Sequence[Layer], count: int, seconds: float | None = None
+) -> effects.Frames:
+    """Endless frames of the whole run, one per ``seconds``."""
+    seconds = seconds or interval(layers)
+    every = max(1, round(effects.DEFAULT_INTERVAL / seconds))
+    running = [_colors(item, every, seconds, count) for item in layers]
     step = 0
     while True:
         frame = [OFF] * count

@@ -12,13 +12,15 @@ from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.data_entry_flow import FlowResultType, UnknownHandler
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
-from homeassistant.loader import async_get_integration
+from homeassistant.loader import IntegrationNotFound, async_get_integration
+from homeassistant.requirements import RequirementsNotFound
 from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
 
@@ -81,6 +83,9 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         ws_save_collections,
         ws_save_joined,
         ws_save_links,
+        ws_import_calendar,
+        ws_find_team,
+        ws_team,
         ws_save_tabs,
         ws_teams,
         ws_save_swatches,
@@ -256,6 +261,9 @@ async def ws_preview(hass: HomeAssistant, connection, msg: dict[str, Any]) -> No
         connection.send_error(msg["id"], websocket_api.ERR_NOT_SUPPORTED, "No bulb count set")
         return
     if design := msg.get("design") or device.own.get(msg["effect"]):
+        if design["kind"] == own.TIMELINE:  # the page draws it, at any time and any length
+            connection.send_result(msg["id"], {"timeline": design})
+            return
         interval, shown = await hass.async_add_executor_job(own.preview, design, count)
         connection.send_result(
             msg["id"], {"interval": interval, "frames": [_hex(frame) for frame in shown]}
@@ -342,7 +350,7 @@ def _look_colors(device: GoveeEavesDevice, look: dict[str, Any]) -> list[str | N
     if scene := device.scenes.get(look["effect"]):
         return _hex(scene_view.scene_colors(scene))
     if design := device.own.get(look["effect"]):
-        return _hex(design["colors"][:4])
+        return _hex(own.colors(design))
     key = next((k for k, label in effects.LABELS.items() if label == look["effect"]), None)
     return _hex(effects.DEFAULT_COLORS[key]) if key else []
 
@@ -650,7 +658,7 @@ async def ws_save_tabs(hass: HomeAssistant, connection, msg: dict[str, Any]) -> 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "govee_eaves/teams",
-        vol.Optional("league"): vol.In(sports.LEAGUES),
+        vol.Optional("league"): vol.Match(rf"^{sports.LEAGUE_PATTERN}\Z"),
     }
 )
 @websocket_api.require_admin
@@ -702,3 +710,103 @@ async def ws_save_hidden_parts(hass: HomeAssistant, connection, msg: dict[str, A
         return
     await hass.data[HOUSES].async_save(msg["entry_id"], "hidden_parts", msg["hidden"])
     connection.send_result(msg["id"])
+
+
+IMPORT_PROBLEMS = {
+    "already_configured": "A calendar with this name or link has been added already",
+    "forbidden": "The link was refused. Check that the calendar is shared, or use its secret link",
+    "cannot_connect": "Nothing was found at this link. Check that it is complete",
+    "timeout_connect": "The link didn't answer in time. Try again later",
+    "invalid_ics_file": "This link doesn't lead to a calendar in iCal format",
+}
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/import_calendar",
+        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=60)),
+        vol.Required("url"): vol.All(str, vol.Strip, vol.Length(min=1, max=2000)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_import_calendar(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Add a calendar by its link, with Home Assistant's own Remote Calendar."""
+
+    def fail(text: str) -> None:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, text)
+
+    kind, separator, rest = msg["url"].partition("://")
+    if not separator or kind.lower() not in ("webcal", "webcals", "http", "https"):
+        fail("The link has to start with https:// or webcal://")
+        return
+    url = f"{'http' if kind.lower() == 'http' else 'https'}://{rest}"
+    flows = hass.config_entries.flow
+    try:
+        result = await flows.async_init(
+            "remote_calendar",
+            context={"source": SOURCE_USER},
+            data={"calendar_name": msg["name"], "url": url, "verify_ssl": True},
+        )
+    except (UnknownHandler, IntegrationNotFound, RequirementsNotFound):
+        fail("This Home Assistant can't follow links to calendars. Update it first")
+        return
+    if result["type"] is FlowResultType.FORM:
+        flows.async_abort(result["flow_id"])
+        if result["step_id"] == "auth":
+            fail(
+                "This calendar needs a user name and password. Add it under Settings → Devices & "
+                "services with Remote Calendar"
+            )
+            return
+    if result["type"] is not FlowResultType.CREATE_ENTRY:
+        reason = result.get("reason") or (result.get("errors") or {}).get("base")
+        fail(IMPORT_PROBLEMS.get(reason, "The calendar couldn't be added"))
+        return
+    entities = er.async_entries_for_config_entry(er.async_get(hass), result["result"].entry_id)
+    if not entities:
+        fail("The calendar was added, but isn't ready yet. Try again in a few minutes")
+        return
+    connection.send_result(msg["id"], {"calendar": entities[0].entity_id, "name": msg["name"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/find_team",
+        vol.Required("text"): vol.All(str, vol.Strip, vol.Length(min=3, max=60)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_find_team(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Teams and leagues of any kind with these words in their name."""
+    if (found := await sports.async_find(hass, msg["text"])) is None:
+        connection.send_error(
+            msg["id"], websocket_api.ERR_UNKNOWN_ERROR, "ESPN can't be searched right now. Try again later"
+        )
+        return
+    connection.send_result(msg["id"], found)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "govee_eaves/team",
+        vol.Required("league"): vol.Match(rf"^{sports.LEAGUE_PATTERN}\Z"),
+        vol.Required("team"): vol.Match(rf"^{sports.TEAM_PATTERN}\Z"),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_team(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """One team with its colors, if its games can be followed."""
+    if (team := await sports.async_team(hass, msg["league"], msg["team"])) is None:
+        connection.send_error(
+            msg["id"], websocket_api.ERR_UNKNOWN_ERROR, "This team couldn't be loaded. Try again later"
+        )
+        return
+    if not await sports.async_has_schedule(hass, msg["league"], msg["team"]):
+        connection.send_error(
+            msg["id"], websocket_api.ERR_NOT_FOUND, "ESPN gives no game schedule for this team, so it can't be followed"
+        )
+        return
+    connection.send_result(msg["id"], team)

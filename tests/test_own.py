@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+import voluptuous as vol
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr
@@ -204,3 +205,117 @@ async def test_effect_groups(hass: HomeAssistant, controller, hass_ws_client) ->
     assert answer["result"]["collections"][0]["effects"] == ["Ours", "Chase"]
     await ask(client, "delete_effect", entry_id=entry.entry_id, effect_id="e1")
     assert (await listed())[0]["effects"] == ["Chase"]
+
+
+# --- timed ones ------------------------------------------------------------------------------
+
+
+def paint_step(seconds, *layers, fade=0):
+    """One step: (bulbs, color or basic effect or None for off) for each layer."""
+    looks = [
+        {"type": "off"} if look is None
+        else {"type": "pattern", "design": look} if isinstance(look, dict)
+        else {"type": "color", "rgb": list(look)}
+        for _, look in layers
+    ]
+    return {
+        "seconds": seconds, "fade": fade,
+        "layers": [
+            {"bulbs": list(bulbs), "look": look}
+            for (bulbs, _), look in zip(layers, looks, strict=True)
+        ],
+    }
+
+
+def timed(*steps, end="repeat", name="Show"):
+    return own.EFFECT_SCHEMA(
+        {"id": "t1", "name": name, "kind": "timeline", "end": end, "steps": list(steps)}
+    )
+
+
+def test_each_bulb_changes_exactly_on_time():
+    effect = timed(
+        paint_step(0.3, ([1], R)),
+        paint_step(1.2, ([1], G), ([3], B)),
+        paint_step(0.5, ([2], W)),
+    )
+    draw = own.drawing(effect, 3)
+    assert draw(0) == draw(0.299) == [R, OFF, OFF]
+    assert draw(0.3) == draw(1.499) == [G, OFF, B]
+    assert draw(1.5) == draw(1.999) == [OFF, W, OFF]
+    assert draw(2.0) == draw(200.0) == [R, OFF, OFF], "and again"
+    # Frame by frame, as it is sent: 3, 12 and 5 frames of a tenth of a second.
+    steps = mix.frames([mix.layer([1, 2, 3], {"type": "effect", "effect": "Show"}, {"Show": effect})], 3)
+    shown = [tuple(next(steps)) for _ in range(20)]
+    assert [shown.count(tuple(draw(t))) for t in (0, 0.3, 1.5)] == [3, 12, 5]
+
+
+def test_what_happens_after_the_last_step():
+    steps = [paint_step(1, ([1], R)), paint_step(1, ([1], G))]
+    assert own.drawing(timed(*steps), 1)(2.5) == [R]
+    assert own.drawing(timed(*steps, end="hold"), 1)(99) == [G]
+    assert own.drawing(timed(*steps, end="off"), 1)(1.9) == [G]
+    assert own.drawing(timed(*steps, end="off"), 1)(2) == [OFF]
+
+
+def test_steps_can_fade_in():
+    steps = [paint_step(1, ([1], R), fade=0.5), paint_step(1, ([1], G), fade=1)]
+    assert own.drawing(timed(*steps), 1)(1.5) == [(128, 128, 0)]
+    # The first comes from the last one when it repeats, and otherwise from dark.
+    assert own.drawing(timed(*steps), 1)(2.25) == own.drawing(timed(*steps), 1)(0.25)
+    assert own.drawing(timed(*steps), 1)(0.25)[0][1] > 100
+    assert own.drawing(timed(*steps, end="hold"), 1)(0.25) == [(128, 0, 0)]
+    assert timed(paint_step(0.5, fade=3))["steps"][0]["fade"] == 0.5, "not longer than the step"
+
+
+def test_patterns_in_steps():
+    stripes = make(width=1, speed=2)  # one bulb per second
+    same = ([1, 2], stripes)
+    draw = own.drawing(timed(paint_step(1, same), paint_step(1, same, ([3], W)), end="hold"), 3)
+    assert [draw(0), draw(1)] == [[R, G, OFF], [G, R, W]], "it runs on into the next step"
+    other = own.drawing(timed(paint_step(1, ([1], R)), paint_step(1, same), end="hold"), 2)
+    assert other(1) == [R, G], "and starts at its beginning otherwise"
+    # Painted over in order.
+    assert own.drawing(timed(paint_step(1, same, ([2], None))), 2)(0) == [R, OFF]
+
+
+def test_timed_on_a_part_keeps_the_bulb_numbers():
+    effect = timed(paint_step(1, ([1], R), ([5], G)), paint_step(1, ([5], B)))
+    layers = [mix.layer([4, 5], {"type": "effect", "effect": "Show"}, {"Show": effect})]
+    assert next(mix.frames(layers, 6)) == [OFF, OFF, OFF, OFF, G, OFF]
+    # At the pace of lights that only take four pictures a second it keeps its time.
+    steps = mix.frames(layers, 6, 0.25)
+    assert [next(steps)[4] for _ in range(9)] == [G] * 4 + [B] * 4 + [G]
+
+
+def test_timed_limits():
+    for wrong in (
+        timed_raw(steps=[]),
+        timed_raw(steps=[paint_step(0)]),
+        timed_raw(steps=[paint_step(1, ([0], R))]),
+        timed_raw(steps=[paint_step(1, ([1], timed(paint_step(1))))]),
+        timed_raw(end="explode"),
+    ):
+        with pytest.raises(vol.Invalid):
+            own.EFFECT_SCHEMA(wrong)
+    assert not own.moves(timed(paint_step(1, ([1], R))))
+    assert own.moves(timed(paint_step(1, ([1], R)), end="off"))
+    assert own.colors(timed(paint_step(1, ([1], R), ([2], None)), paint_step(1, ([1], B)))) == [R, B]
+
+
+def timed_raw(**more):
+    return {"id": "t", "name": "T", "kind": "timeline", "steps": [paint_step(1, ([1], R))], **more}
+
+
+async def test_save_and_play_a_timed_one(hass: HomeAssistant, controller, hass_ws_client) -> None:
+    entry = await setup(hass, lights=6)
+    client = await hass_ws_client(hass)
+    effect = timed(paint_step(0.2, (range(1, 7), R)), paint_step(0.2, ([1, 2], G)), end="hold")
+    assert (await save(client, entry, effect))["success"]
+    shown = await ask(client, "preview", entry_id=entry.entry_id, effect="Show")
+    assert shown["result"]["timeline"] == effect
+    await turn(hass, "turn_on", effect="Show")
+    await asyncio.sleep(0.8)
+    assert entry.runtime_data.frame == [G, G, OFF, OFF, OFF, OFF]
+    assert hass.states.get(MAIN).attributes["effect"] == "Show"
+    await turn(hass, "turn_off")

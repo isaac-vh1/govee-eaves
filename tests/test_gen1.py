@@ -220,3 +220,20 @@ async def test_picking_a_few_bulbs_sends_two_upload_frames(hass: HomeAssistant, 
     assert [frame[:2].hex() for frame in sent] == ["a300", "a3ff", "3305"]
     assert sent[0][2:5] == bytes([0x01, 0x02, 0x03])
     assert any(sent[1][2:19]), "the second frame is not empty"
+
+
+async def test_a_sketch_that_stays_the_same_is_not_sent_all_the_time(
+    hass: HomeAssistant, controller, monkeypatch
+) -> None:
+    from custom_components.govee_eaves import device as device_mod
+
+    monkeypatch.setattr(device_mod, "SKETCH_MIN_INTERVAL", 0.05)
+    entry = await setup(hass, lights=6)
+    await entry.runtime_data.async_start_effect(
+        "test", iter([[RED] * 6] * 10 + [[BLUE] * 6] * 100), 0.05
+    )
+    controller.clear()
+    await asyncio.sleep(1.0)
+    red, blue = (protocol.sketch_frames([color] * 6, 100) for color in (RED, BLUE))
+    assert [sketches(controller).count(sketch) for sketch in (red, blue)] == [2, 2]
+    await entry.runtime_data.async_stream_stop()

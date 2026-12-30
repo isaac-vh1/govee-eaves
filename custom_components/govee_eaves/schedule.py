@@ -128,12 +128,24 @@ def _dates_in_order(rule: dict[str, Any]) -> dict[str, Any]:
 def _hours_for_events(rule: dict[str, Any]) -> dict[str, Any]:
     if rule["event"] and rule["date"]:
         raise vol.Invalid("a change to certain days can't follow a calendar")
-    if rule["event"] and rule["event"]["when"] == "event" and not rule["hours"]:
+    if rule["event"] and rule["event"]["when"] in ("event", "span") and not rule["hours"]:
         raise vol.Invalid("set the hours for all-day events")
+    if rule["game"] and rule["game"]["when"] == "span" and not rule["hours"]:
+        raise vol.Invalid("set the hours to compare with the game")
+    if rule["event"] and (when := rule["event"]["when"]) in ("before", "after"):
+        if not rule["event"][when]:
+            raise vol.Invalid(f"set the minutes {when} the event")
     if rule["game"] and (rule["date"] or rule["event"]):
         raise vol.Invalid("a rule for a team can't also follow days or a calendar")
     return rule
 
+
+# For "span", one stretch around a game or an event. It starts at the rule's hours or "before"
+# minutes ahead, whichever is first or last, and stops in the same way with "after".
+WHICHEVER = {
+    vol.Optional("begin", default="first"): vol.In(("first", "last")),
+    vol.Optional("finish", default="last"): vol.In(("first", "last")),
+}
 
 # Events in one of Home Assistant's calendars decide when, instead of days and season.
 EVENT_SCHEMA = vol.Schema(
@@ -143,23 +155,30 @@ EVENT_SCHEMA = vol.Schema(
         vol.Optional("text", default=""): vol.All(str, vol.Strip, vol.Length(max=100)),
         # "event": as long as it lasts, with the rule's hours for all-day events.
         # "day": on its days, with the rule's hours or as a theme.
-        vol.Optional("when", default="event"): vol.In(("event", "day")),
+        # "before" and "after": only that many minutes up to its start, or from its end.
+        vol.Optional("when", default="event"): vol.In(
+            ("event", "day", "before", "after", "span")
+        ),
         # Minutes to start before the event and to go on after it.
         vol.Optional("before", default=0): vol.All(int, vol.Range(min=0, max=720)),
         vol.Optional("after", default=0): vol.All(int, vol.Range(min=0, max=720)),
+        **WHICHEVER,
     }
 )
 
 # The games of a team decide when.
 GAME_SCHEMA = vol.Schema(
     {
-        vol.Required("league"): vol.In(sports.LEAGUES),
-        vol.Required("team"): _matching(r"\d{1,12}", "expected a team"),
+        vol.Required("league"): _matching(sports.LEAGUE_PATTERN, "expected a league"),
+        vol.Required("team"): _matching(sports.TEAM_PATTERN, "expected a team"),
         vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=80)),
         # "day": on days with a game, with the rule's hours or as a theme.
         # "before" and "win": for "minutes" up to the start, or after winning.
-        vol.Required("when"): vol.In(("day", "before", "during", "win")),
+        vol.Required("when"): vol.In(("day", "before", "during", "win", "span")),
         vol.Optional("minutes", default=60): vol.All(int, vol.Range(min=1, max=720)),
+        vol.Optional("before", default=60): vol.All(int, vol.Range(min=0, max=720)),
+        vol.Optional("after", default=0): vol.All(int, vol.Range(min=0, max=720)),
+        **WHICHEVER,
     }
 )
 
@@ -257,19 +276,50 @@ def event_key(rule: dict[str, Any]) -> str:
     return json.dumps([rule["event"]["calendar"], rule["event"]["text"].casefold()])
 
 
-def _happens(rule: dict[str, Any], events: Events) -> tuple[list, set[date]]:
+def _stretch(
+    rule: dict[str, Any], start: datetime, end: datetime, moment: Moment
+) -> tuple[datetime, datetime, date] | None:
+    """One stretch around a game or event and the rule's hours on that evening."""
+    follow = rule["event"] or rule["game"]
+    # Something in the first hours after midnight belongs to the evening before.
+    day = (dt_util.as_local(start) - timedelta(hours=4)).date()
+    begins = [start - timedelta(minutes=follow["before"])]
+    ends = [end + timedelta(minutes=follow["after"])]
+    if hours := _window(rule, day, moment):
+        begins.append(hours[0])
+        ends.append(hours[1])
+    begin = (min if follow["begin"] == "first" else max)(begins)
+    finish = (max if follow["finish"] == "last" else min)(ends)
+    return (dt_util.as_utc(begin), dt_util.as_utc(finish), day) if finish > begin else None
+
+
+def _happens(
+    rule: dict[str, Any], events: Events, moment: Moment
+) -> tuple[list, set[date]]:
     """When a rule's events begin and end, and the days on which it uses its own hours."""
     timed, days = [], set()
-    during = rule["event"]["when"] == "event"
+    when = rule["event"]["when"]
+    before, after = (timedelta(minutes=rule["event"][key]) for key in ("before", "after"))
     for first, last in events.get(event_key(rule), []):
         if len(first) == 10:
+            if when in ("before", "after"):
+                continue  # it has no times
             start, end = date.fromisoformat(first), date.fromisoformat(last)
         else:
             begin, finish = datetime.fromisoformat(first), datetime.fromisoformat(last)
             start = dt_util.as_local(begin).date()
-            if during:
-                begin -= timedelta(minutes=rule["event"]["before"])
-                finish += timedelta(minutes=rule["event"]["after"])
+            if when == "span":
+                if stretch := _stretch(rule, begin, finish, moment):
+                    timed.append(stretch)
+                continue
+            if when != "day":
+                if when == "before":
+                    begin, finish = begin - before, begin
+                elif when == "after":
+                    begin, finish = finish, finish + after
+                    start = dt_util.as_local(begin).date()
+                else:
+                    begin, finish = begin - before, finish + after
                 if finish > begin:
                     timed.append((dt_util.as_utc(begin), dt_util.as_utc(finish), start))
                 continue
@@ -287,7 +337,7 @@ def team_key(rule: dict[str, Any]) -> str:
 Games = dict[str, list[sports.Game]]
 
 
-def _plays(rule: dict[str, Any], games: Games) -> tuple[list, set[date]]:
+def _plays(rule: dict[str, Any], games: Games, moment: Moment) -> tuple[list, set[date]]:
     """The same for a rule that follows a team."""
     timed, days = [], set()
     when, extra = rule["game"]["when"], timedelta(minutes=rule["game"]["minutes"])
@@ -296,11 +346,14 @@ def _plays(rule: dict[str, Any], games: Games) -> tuple[list, set[date]]:
             day = date.fromisoformat(game["start"])
         else:
             day = dt_util.as_local(start).date()
-        if when == "day":
-            days.add(day)
+        if when == "day" or (when == "span" and start is None):
+            days.add(day)  # with only the hours while the time isn't known
         elif start is not None:
             end = datetime.fromisoformat(game["end"])
-            if when == "before":
+            if when == "span":
+                if stretch := _stretch(rule, start, end, moment):
+                    timed.append(stretch)
+            elif when == "before":
                 timed.append((start - extra, start, day))
             elif when == "during":
                 timed.append((start, end, day))
@@ -334,9 +387,9 @@ def plan(
     event_days = {}
     for rank, rule in enumerate(ranked):
         if rule.get("event"):
-            timed, event_days[rank] = _happens(rule, events or {})
+            timed, event_days[rank] = _happens(rule, events or {}, moment)
         elif rule.get("game"):
-            timed, event_days[rank] = _plays(rule, games or {})
+            timed, event_days[rank] = _plays(rule, games or {}, moment)
         else:
             continue
         for start, end, day in timed:

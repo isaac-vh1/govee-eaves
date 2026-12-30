@@ -53,6 +53,7 @@ class GoveeEavesDevice:
         # How bulb-by-bulb pictures go out: streamed frames, or sketches on lights that
         # don't take a stream (first-generation Permanent Outdoor Lights).
         self.bulb_mode = bulb_mode
+        self._last_sketch: tuple[bytes, int, float] = (b"", 0, 0.0)
         self.entry_id = ""
         self.platforms: list[str] = []  # that were set up for it
         self.host = host
@@ -338,11 +339,13 @@ class GoveeEavesDevice:
     async def async_show_layers(self, layers: Sequence[mix.Layer]) -> None:
         count = self.check_stream()
         layers = mix.tidy(layers, count)
-        steps = mix.frames(layers, count)
+        # Drawn for the frame rate these lights get, so timed effects keep their time.
+        interval = self._step_time(mix.interval(layers))
+        steps = mix.frames(layers, count, interval)
         if mix.moves(layers):
             whole = len(layers) == 1 and len(layers[0]["bulbs"]) == count
             label = layers[0]["look"]["effect"] if whole else "mix"
-            await self.async_start_effect(mix.KEYS.get(label, label), steps, mix.interval(layers))
+            await self.async_start_effect(mix.KEYS.get(label, label), steps, interval)
         else:
             mine, shares = self._split(next(steps))
             await self._show_still(mine)
@@ -633,8 +636,7 @@ class GoveeEavesDevice:
         the background until streaming stops, a segment is set or something else streams."""
         first = [protocol.clamp_rgb(c) for c in next(frames)]
         self._picture_message(self._split(first)[0])  # raise bad input here, not later
-        if self.sketching or any(member.sketching for member in self._members):
-            interval = max(interval, SKETCH_MIN_INTERVAL)
+        interval = self._step_time(interval)
         await self.async_stream(first, hold=False)
         for device in (self, *self._members):
             device._cancel_keepalive()  # the next steps keep it going
@@ -643,6 +645,11 @@ class GoveeEavesDevice:
             self._run_effect(frames, interval), f"govee_eaves effect {name} {self.host}"
         )
         self._notify()
+
+    def _step_time(self, interval: float) -> float:
+        """Seconds per frame: sketches can't follow each other as fast as a stream."""
+        slow = self.sketching or any(member.sketching for member in self._members)
+        return max(interval, SKETCH_MIN_INTERVAL) if slow else interval
 
     async def _run_effect(
         self, frames: Iterator[Sequence[Sequence[int]]], interval: float
@@ -673,6 +680,15 @@ class GoveeEavesDevice:
 
     async def _send_step(self, colors: Sequence[Sequence[int]]) -> None:
         # Once: the next frame follows soon anyway, and repeats would slow it.
+        if self.sketching:
+            # A sketch stays by itself, so one that doesn't change only goes out twice, and
+            # then now and then in case both got lost.
+            last, times, sent = self._last_sketch
+            message, now = self._picture_message(colors), self.hass.loop.time()
+            times = times + 1 if message == last else 1
+            if times > 2 and now - sent < STREAM_KEEPALIVE:
+                return
+            self._last_sketch = (message, times, now)
         await self._send([self._picture_message(colors)], repeat=1)
         self._show_frame(colors)
 
